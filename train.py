@@ -4,6 +4,7 @@ import torch.optim as optim
 import timeit
 import numpy as np
 import shutil
+import argparse
 
 from dataloader import get_dataloaders
 from swin_transformer_v2 import SwinTransformerV2
@@ -87,7 +88,7 @@ def train():
         tr_time = 0
         if conn.isdistributed:
             sampler.set_epoch(epoch)
-        for i, (input, target) in enumerate(train_dataloader):
+        for i, (input, target, _) in enumerate(train_dataloader):
             tr_start = timeit.default_timer()
             input, target = input.to(device), target.to(device)
             optimizer.zero_grad()
@@ -116,4 +117,7 @@ def train():
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--yaml_config", default='./config/singlestep.yaml', type=str)
+    args = parser.parse_args()
     train()

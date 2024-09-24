@@ -14,8 +14,8 @@ def get_dataloaders(
     train_ds = ERA5OneStepDataset(
         data_array[: int(data_array.shape[0] * split[0])],
         torch.get_default_dtype(),
-        in_channels=in_channels,
-        out_channels=out_channels,
+        in_channels,
+        out_channels,
     )
     if distributed:
         sampler = DistributedSampler(train_ds)  # shuffles by default
@@ -29,13 +29,13 @@ def get_dataloaders(
         pin_memory=torch.cuda.is_available(),
     )
     means = torch.zeros(len(in_channels))
-    for img, _ in train_dataloader:
+    for img, _, _ in train_dataloader:
         img = img.view(img.shape[0], img.shape[1], -1)
         means = means + img.mean(2).sum(0)
     means = means / len(train_dataloader)
 
     stds = torch.zeros(len(in_channels))
-    for img, _ in train_dataloader:
+    for img, _, _ in train_dataloader:
         img = img.view(img.shape[0], img.shape[1], -1)
         stds = (
             stds + ((img - means.unsqueeze(1)) ** 2).sum([0, 2]) / img.shape[-1]
@@ -99,7 +99,7 @@ class ERA5OneStepDataset(Dataset):
             target_field = self._normalize(
                 target_field, self.out_channels, repeat_times=self.n_future
             )
-        return input_field, target_field
+        return input_field, target_field, index
 
     def _normalize(self, img, channels, repeat_times=1):
         if self.normalize:
