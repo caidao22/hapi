@@ -668,7 +668,7 @@ class SwinTransformerV2(nn.Module):
         img_size (int | tuple(int)): Input image size. Default 224
         patch_size (int | tuple(int)): Patch size. Default: 4
         in_chans (int): Number of input image channels. Default: 3
-        num_classes (int): Number of classes for classification head. Default: 1000
+        out_chans (int): Number of output image channels for head. Default: 3
         embed_dim (int): Patch embedding dimension. Default: 96
         depths (tuple(int)): Depth of each Swin Transformer layer.
         num_heads (tuple(int)): Number of attention heads in different layers.
@@ -691,7 +691,6 @@ class SwinTransformerV2(nn.Module):
         patch_size=4,
         in_chans=3,
         out_chans=3,
-        num_classes=1000,
         embed_dim=96,
         depths=[2, 2, 6, 2],
         num_heads=[3, 6, 12, 24],
@@ -713,7 +712,6 @@ class SwinTransformerV2(nn.Module):
         self.patch_size = patch_size
         self.in_chans = in_chans
         self.out_chans = out_chans
-        self.num_classes = num_classes
         self.num_layers = len(depths)
         self.embed_dim = embed_dim
         self.ape = ape
@@ -777,7 +775,6 @@ class SwinTransformerV2(nn.Module):
 
         # self.norm = norm_layer(self.num_features)
         # self.avgpool = nn.AdaptiveAvgPool1d(1)
-        # self.head = nn.Linear(self.num_features, num_classes) if num_classes > 0 else nn.Identity()
         self.head = nn.Linear(
             embed_dim * 2 ** (self.num_layers - 1),
             self.out_chans
@@ -855,5 +852,5 @@ class SwinTransformerV2(nn.Module):
             * self.patches_resolution[1]
             // (2**self.num_layers)
         )
-        flops += self.num_features * self.num_classes
+        flops += self.num_features * self.out_chans
         return flops

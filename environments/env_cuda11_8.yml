@@ -18,3 +18,4 @@ dependencies:
   - cartopy
   - pooch
   - cfgrib
+  - ruamel.yaml

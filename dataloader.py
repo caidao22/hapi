@@ -10,12 +10,14 @@ def get_dataloaders(
     out_channels=[0],
     split=(0.8, 0.2),
     distributed=None,
+    steps=1,
 ):
-    train_ds = ERA5OneStepDataset(
+    train_ds = ERA5Dataset(
         data_array[: int(data_array.shape[0] * split[0])],
         torch.get_default_dtype(),
         in_channels,
         out_channels,
+        dt=steps,
     )
     if distributed:
         sampler = DistributedSampler(train_ds)  # shuffles by default
@@ -42,11 +44,12 @@ def get_dataloaders(
         )  # try to avoid overflow
     stds = torch.sqrt(stds / len(train_dataloader))
     train_ds.set_means_stds(means, stds)
-    val_ds = ERA5OneStepDataset(
+    val_ds = ERA5Dataset(
         data_array[: int(data_array.shape[0] * split[1])],
         torch.get_default_dtype(),
         in_channels=in_channels,
         out_channels=out_channels,
+        dt=steps,
         normalize=True,
         data_means=means,
         data_stds=stds,
@@ -60,7 +63,7 @@ def get_dataloaders(
     return train_dataloader, val_dataloader, sampler
 
 
-class ERA5OneStepDataset(Dataset):
+class ERA5Dataset(Dataset):
     def __init__(
         self,
         data_array,
@@ -68,7 +71,7 @@ class ERA5OneStepDataset(Dataset):
         in_channels,
         out_channels,
         data_freq=1,  # data frequency
-        dt=1,  # step size
+        dt=1,  # step size, by default one step ahead
         n_future=1,  # number of future steps
         normalize=False,
         data_means=None,
