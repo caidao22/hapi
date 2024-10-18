@@ -1,0 +1,21 @@
+  steps: 1
+  batch_size: 128
+  in_variables: ['runoff']
+  out_variables: ['runoff']
+  outdir: ./runoff_only
+  hot_start: false
+  restart_lr: false
+  TRAIN:
+    EPOCHS: 3000
+    WARMUP_EPOCHS: 5
+    WEIGHT_DECAY: 1e-8 # unused
+    BASE_LR: 8e-04
+    WARMUP_LR: 8e-08
+    MIN_LR: 8e-07
+    LR_SCHEDULER:
+      NAME: cosine
+      EPOCHS_PER_CYCLE: 30
+      DECAY_EPOCHS: 30 # only for step lr
+      DECAY_RATE: 0.1 # only for step lr
+      MULTISTEPS: []
+      WARMUP_PREFIX: true

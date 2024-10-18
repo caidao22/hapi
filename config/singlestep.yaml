@@ -1,0 +1,21 @@
+  steps: 1
+  batch_size: 128
+  in_variables: ['runoff', 'total_precipitation', 'total_evaporation', 'volumetric_soil_water_layer_1', 'surface_solar_radiation_downwards']
+  out_variables: ['runoff', 'total_precipitation', 'total_evaporation', 'volumetric_soil_water_layer_1', 'surface_solar_radiation_downwards']
+  outdir: ./results_steps1
+  hot_start: true
+  restart_lr: false
+  TRAIN:
+    EPOCHS: 3000
+    WARMUP_EPOCHS: 5
+    WEIGHT_DECAY: 1e-8 # unused
+    BASE_LR: 8e-04
+    WARMUP_LR: 8e-08
+    MIN_LR: 8e-07
+    LR_SCHEDULER:
+      NAME: cosine
+      EPOCHS_PER_CYCLE: 30
+      DECAY_EPOCHS: 30 # only for step lr
+      DECAY_RATE: 0.1 # only for step lr
+      MULTISTEPS: []
+      WARMUP_PREFIX: true
