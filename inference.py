@@ -1,0 +1,122 @@
+import torch
+import torch.nn as nn
+import timeit
+import numpy as np
+import argparse
+from ruamel.yaml import YAML
+import os
+
+from dataloader import get_dataloaders
+from swin_transformer_v2 import SwinTransformerV2
+
+
+class inference:
+    def __init__(self, config, args):
+        self.config = config
+        self.args = args
+        self.print_rate = 10  # frequency of printing the details
+        self.device = torch.device(
+            "cuda:{}".format(self.gpu) if torch.cuda.is_available() else "cpu"
+        )
+        # load the data array from npz files
+        load_variables = config["in_variables"]
+        data_list = [[] for _ in range(len(load_variables))]
+        for k in range(len(load_variables)):
+            data_list[k] = np.load(
+                f"./preprocessed_data/{load_variables[k]}_2000-2002.npz"
+            )["data"]
+        data_array = np.stack(data_list, axis=1)
+        _, self.val_dataloader, _ = get_dataloaders(
+            # config["batch_size"],
+            1,
+            data_array,
+            in_channels=[*range(len(config["in_variables"]))],
+            out_channels=[*range(len(config["out_variables"]))],
+            steps=config["steps"],
+        )
+        self.loss_obj = nn.L1Loss()
+        self.model = self.get_model()
+        self.restore_checkpoint(load_best=True, filepath=self.config["outdir"])
+        self.model.eval()
+
+    def get_model(self):
+        print_model = True
+        model = SwinTransformerV2(
+            img_size=(64, 64),
+            in_chans=len(self.config["in_variables"]),
+            out_chans=len(self.config["out_variables"]),
+            patch_size=1,
+            embed_dim=96,
+            window_size=2,
+            patch_norm=False,
+            drop_path_rate=0.1,
+            full_pos_embed=True,
+            rel_pos=False,
+            depths=(2, 2, 4),
+        ).to(self.device, dtype=torch.get_default_dtype())
+        if print_model:
+            from torchinfo import summary
+
+            summary(
+                model, (1, len(self.config["in_variables"]), 64, 64), device=self.device
+            )
+        return model
+
+    def restore_checkpoint(self, load_best=True, filepath=".", filename="checkpoint"):
+        modelfile = filepath + (
+            "/model_best.pth.tar" if load_best else "/" + filename + ".pth.tar"
+        )
+        state = torch.load(modelfile, map_location=self.device, weights_only=False)
+        self.current_epoch = state["epoch"]
+        if "best_val_metric" in state:
+            self.best_val_metric = state["best_val_metric"]
+            print(
+                "Restoring checkpoint at Epoch %d with the metric %1.2e"
+                % (self.current_epoch, self.best_val_metric)
+                + (" (best)" if load_best else "")
+            )
+        nn.modules.utils.consume_prefix_in_state_dict_if_present(
+            state["model_state"], "module."
+        )
+        self.model.load_state_dict(state["model_state"])
+
+    def predict(self, steps=1):
+        pred_time = 0
+        pred_loss = []
+        with torch.no_grad():
+            for i, (input, target, _) in enumerate(self.val_dataloader):
+                pred_start = timeit.default_timer()
+                input, target = input.to(self.device), target.to(self.device)
+                output = self.model(input)
+                loss = self.loss_obj(output, target)
+                pred_loss.append(loss.item())
+                pred_end = timeit.default_timer()
+                pred_time += pred_end - pred_start
+                if i == 0 or (i + 1) % self.print_rate == 0:
+                    print(
+                        "        Iter %5d | pred loss: %1.2e"
+                        % (
+                            i + 1,
+                            loss.item(),
+                        )
+                    )
+        print(
+            "    Total time: %8.3fs | avg loss: %1.2e"
+            % (
+                pred_time,
+                np.mean(pred_loss),
+            )
+        )
+        return pred_time
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--yaml_config", default="./config/singlestep.yaml", type=str)
+    args = parser.parse_args()
+
+    with open(os.path.abspath(args.yaml_config)) as stream:
+        yaml = YAML()
+        config = yaml.load(stream)
+    infer = inference(config, args)
+    infer.predict()
