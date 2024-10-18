@@ -11,4 +11,4 @@ torchrun \
     --standalone \
     --nnodes=1 \
     --nproc_per_node=$NUM_TRAINERS \
-    ./train.py
+    ./train.py --yaml_config config/singlestep.yaml
