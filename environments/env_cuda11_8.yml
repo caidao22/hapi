@@ -10,7 +10,7 @@ dependencies:
   - torchvision
   - eccodes
   - xarray
-  - timm
+  - timm=0.4.12
   - torchinfo
   - matplotlib
   - pygrib
