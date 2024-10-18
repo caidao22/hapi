@@ -8,7 +8,7 @@ def get_dataloaders(
     data_array,
     in_channels=[0],
     out_channels=[0],
-    split=(0.8, 0.2),
+    split=(0.9, 0.1),
     distributed=None,
     steps=1,
 ):
@@ -34,18 +34,21 @@ def get_dataloaders(
     for img, _, _ in train_dataloader:
         img = img.view(img.shape[0], img.shape[1], -1)
         means = means + img.mean(2).sum(0)
-    means = means / len(train_dataloader)
-
+    means = means / len(train_dataloader.dataset)
     stds = torch.zeros(len(in_channels))
     for img, _, _ in train_dataloader:
         img = img.view(img.shape[0], img.shape[1], -1)
         stds = (
             stds + ((img - means.unsqueeze(1)) ** 2).sum([0, 2]) / img.shape[-1]
         )  # try to avoid overflow
-    stds = torch.sqrt(stds / len(train_dataloader))
+    stds = torch.sqrt(stds / len(train_dataloader.dataset))
     train_ds.set_means_stds(means, stds)
     val_ds = ERA5Dataset(
-        data_array[: int(data_array.shape[0] * split[1])],
+        data_array[
+            int(data_array.shape[0] * split[0]) : int(
+                data_array.shape[0] * (split[0] + split[1])
+            )
+        ],
         torch.get_default_dtype(),
         in_channels=in_channels,
         out_channels=out_channels,
