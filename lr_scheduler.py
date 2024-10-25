@@ -16,60 +16,60 @@ from timm.scheduler.scheduler import Scheduler
 
 def build_scheduler(config, optimizer, n_iter_per_epoch):
     num_steps_per_cycle = int(
-        config["TRAIN"]["LR_SCHEDULER"]["EPOCHS_PER_CYCLE"] * n_iter_per_epoch
+        config["parameters"]["lr_scheduler_epochs_per_cycle"] * n_iter_per_epoch
     )
-    warmup_steps = int(config["TRAIN"]["WARMUP_EPOCHS"] * n_iter_per_epoch)
+    warmup_steps = int(config["parameters"]["warmup_epochs"] * n_iter_per_epoch)
     decay_steps = int(
-        config["TRAIN"]["LR_SCHEDULER"]["DECAY_EPOCHS"] * n_iter_per_epoch
+        config["parameters"]["lr_scheduler_decay_epochs"] * n_iter_per_epoch
     )
     multi_steps = [
-        i * n_iter_per_epoch for i in config["TRAIN"]["LR_SCHEDULER"]["MULTISTEPS"]
+        i * n_iter_per_epoch for i in config["parameters"]["lr_scheduler_multisteps"]
     ]
 
     lr_scheduler = None
-    if config["TRAIN"]["LR_SCHEDULER"]["NAME"] == "cosine":
+    if config["parameters"]["lr_scheduler_name"] == "cosine":
         lr_scheduler = CosineLRScheduler(
             optimizer,
             t_initial=(
                 (num_steps_per_cycle - warmup_steps)
-                if config["TRAIN"]["LR_SCHEDULER"]["WARMUP_PREFIX"]
+                if config["parameters"]["lr_scheduler_warmup_prefix"]
                 else num_steps_per_cycle
             ),
             t_mul=2.0,
-            lr_min=config["TRAIN"]["MIN_LR"],
-            warmup_lr_init=config["TRAIN"]["WARMUP_LR"],
+            lr_min=config["parameters"]["min_lr"],
+            warmup_lr_init=config["parameters"]["warmup_lr"],
             warmup_t=warmup_steps,
-            cycle_limit=config["TRAIN"]["EPOCHS"]
-            // config["TRAIN"]["LR_SCHEDULER"][
-                "EPOCHS_PER_CYCLE"
+            cycle_limit=config["parameters"]["epochs"]
+            // config["parameters"][
+                "lr_scheduler_epochs_per_cycle"
             ],  # basically no limit
             t_in_epochs=False,
-            warmup_prefix=config["TRAIN"]["LR_SCHEDULER"]["WARMUP_PREFIX"],
+            warmup_prefix=config["parameters"]["lr_scheduler_warmup_prefix"],
         )
-    elif config["TRAIN"]["LR_SCHEDULER"]["NAME"] == "linear":
+    elif config["parameters"]["lr_scheduler_name"] == "linear":
         lr_scheduler = LinearLRScheduler(
             optimizer,
             t_initial=num_steps_per_cycle,
             lr_min_rate=0.01,
-            warmup_lr_init=config["TRAIN"]["WARMUP_LR"],
+            warmup_lr_init=config["parameters"]["warmup_lr"],
             warmup_t=warmup_steps,
             t_in_epochs=False,
         )
-    elif config["TRAIN"]["LR_SCHEDULER"]["NAME"] == "step":
+    elif config["parameters"]["lr_scheduler_name"] == "step":
         lr_scheduler = StepLRScheduler(
             optimizer,
             decay_t=decay_steps,
-            decay_rate=config["TRAIN"]["LR_SCHEDULER"]["DECAY_RATE"],
-            warmup_lr_init=config["TRAIN"]["WARMUP_LR"],
+            decay_rate=config["parameters"]["lr_scheduler_decay_rate"],
+            warmup_lr_init=config["parameters"]["warmup_lr"],
             warmup_t=warmup_steps,
             t_in_epochs=False,
         )
-    elif config["TRAIN"]["LR_SCHEDULER"]["NAME"] == "multistep":
+    elif config["parameters"]["lr_scheduler_name"] == "multistep":
         lr_scheduler = MultiStepLRScheduler(
             optimizer,
             milestones=multi_steps,
-            gamma=config["TRAIN"]["LR_SCHEDULER"]["GAMMA"],
-            warmup_lr_init=config["TRAIN"]["WARMUP_LR"],
+            gamma=config["parameters"]["lr_scheduler_gamma"],
+            warmup_lr_init=config["parameters"]["warmup_lr"],
             warmup_t=warmup_steps,
             t_in_epochs=False,
         )

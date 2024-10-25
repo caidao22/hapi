@@ -1,21 +1,27 @@
+  group: flood_ex1
+  entity: hongzh
   steps: 1
   batch_size: 128
   in_variables: ['runoff', 'total_precipitation', 'total_evaporation', 'volumetric_soil_water_layer_1', 'surface_solar_radiation_downwards']
   out_variables: ['runoff', 'total_precipitation', 'total_evaporation', 'volumetric_soil_water_layer_1', 'surface_solar_radiation_downwards']
-  outdir: ./results_steps1
-  hot_start: true
+  outdir: ./wandb_results_multivar
+  hot_start: false
   restart_lr: false
-  TRAIN:
-    EPOCHS: 3000
-    WARMUP_EPOCHS: 5
-    WEIGHT_DECAY: 1e-8 # unused
-    BASE_LR: 8e-04
-    WARMUP_LR: 8e-08
-    MIN_LR: 8e-07
-    LR_SCHEDULER:
-      NAME: cosine
-      EPOCHS_PER_CYCLE: 30
-      DECAY_EPOCHS: 30 # only for step lr
-      DECAY_RATE: 0.1 # only for step lr
-      MULTISTEPS: []
-      WARMUP_PREFIX: true
+  wandblogger: true
+  loss: wmae # l1 or wmse or wmae
+  parameters:
+    patch_size: 4
+    window_size: 4
+    depths: '2 2 12'
+    epochs: 3000
+    warmup_epochs: 5
+    weight_decay: 1e-8 # unused
+    base_lr: 2e-04
+    warmup_lr: 8e-08
+    min_lr: 8e-07
+    lr_scheduler_name: cosine
+    lr_scheduler_epochs_per_cycle: 25
+    lr_scheduler_decay_epochs: 25 # only for step lr
+    lr_scheduler_decay_rate: 0.1 # only for step lr
+    lr_scheduler_multisteps: []
+    lr_scheduler_warmup_prefix: true

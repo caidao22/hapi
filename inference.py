@@ -34,7 +34,13 @@ class inference:
             out_channels=[*range(len(config["out_variables"]))],
             steps=config["steps"],
         )
-        self.loss_obj = nn.L1Loss()
+        self.weight = torch.tensor([1, 0, 0, 0, 0], device=self.device)
+        if self.config["loss"] == "l1":
+            self.criterion = nn.L1Loss()
+        if self.config["loss"] == "wmse":
+            self.criterion = self.weighted_mse
+        if self.config["loss"] == "wmae":
+            self.criterion = self.weighted_mae
         self.model = self.get_model()
         self.restore_checkpoint(load_best=True, filepath=self.config["outdir"])
         self.model.eval()
@@ -45,14 +51,16 @@ class inference:
             img_size=(64, 64),
             in_chans=len(self.config["in_variables"]),
             out_chans=len(self.config["out_variables"]),
-            patch_size=1,
-            embed_dim=96,
-            window_size=2,
+            patch_size=self.config["parameters"]["patch_size"],
+            embed_dim=len(self.config["in_variables"])
+            * self.config["parameters"]["patch_size"] ** 2,
+            window_size=self.config["parameters"]["window_size"],
             patch_norm=False,
             drop_path_rate=0.1,
             full_pos_embed=True,
             rel_pos=False,
-            depths=(2, 2, 4),
+            depths=tuple(map(int, self.config["parameters"]["depths"].split())),
+            num_heads=tuple(len(self.config["in_variables"]) * 2**i for i in range(4)),
         ).to(self.device, dtype=torch.get_default_dtype())
         if print_model:
             from torchinfo import summary
@@ -61,6 +69,16 @@ class inference:
                 model, (1, len(self.config["in_variables"]), 64, 64), device=self.device
             )
         return model
+
+    def weighted_mse(self, output, target):
+        weight = self.weight[None, :, None, None]
+        wmse = (weight * (output - target) ** 2).mean()
+        return wmse
+
+    def weighted_mae(self, output, target):
+        weight = self.weight[None, :, None, None]
+        wmae = (weight * torch.abs(output - target)).mean()
+        return wmae
 
     def restore_checkpoint(self, load_best=True, filepath=".", filename="checkpoint"):
         modelfile = filepath + (
@@ -88,7 +106,7 @@ class inference:
                 pred_start = timeit.default_timer()
                 input, target = input.to(self.device), target.to(self.device)
                 output = self.model(input)
-                loss = self.loss_obj(output, target)
+                loss = self.criterion(output, target)
                 pred_loss.append(loss.item())
                 pred_end = timeit.default_timer()
                 pred_time += pred_end - pred_start

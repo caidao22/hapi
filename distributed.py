@@ -39,7 +39,8 @@ class DistributedSetup:
         self.isdistributed = self.world_size > 1
 
     def __del__(self):
-        dist.destroy_process_group()
+        if self.isdistributed:
+            dist.destroy_process_group()
 
 
 def all_reduce_list(data, device, op=dist.ReduceOp.SUM, average=False):
@@ -57,6 +58,15 @@ def all_reduce_scalar(s, device, op=dist.ReduceOp.MAX):
     else:
         s_tensor = torch.tensor(s, device=device)
     dist.all_reduce(s_tensor, op=op)
+    return s_tensor.item()
+
+
+def reduce_scalar(s, device, rank=0, op=dist.ReduceOp.MAX):
+    if torch.is_tensor(s):
+        s_tensor = s.to(device)
+    else:
+        s_tensor = torch.tensor(s, device=device)
+    dist.reduce(s_tensor, rank, op=op)
     return s_tensor.item()
 
 

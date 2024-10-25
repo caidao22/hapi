@@ -7,12 +7,13 @@ import shutil
 import argparse
 from ruamel.yaml import YAML
 import os
+import wandb
 
 from lr_scheduler import build_scheduler
 from dataloader import get_dataloaders
 from swin_transformer_v2 import SwinTransformerV2
 import torch.distributed as dist
-from distributed import DistributedSetup, ismain, barrier, all_reduce_scalar
+from distributed import DistributedSetup, ismain, barrier, reduce_scalar
 from torch.nn.modules.utils import consume_prefix_in_state_dict_if_present
 
 
@@ -38,7 +39,15 @@ class trainer:
             out_channels=[*range(len(config["out_variables"]))],
             distributed=self.conn.isdistributed,
             steps=config["steps"],
+            split=(0.9, 0.1),
         )
+        self.weight = torch.tensor([1, 0, 0, 0, 0], device=self.device)
+        if self.config["loss"] == "l1":
+            self.criterion = nn.L1Loss()
+        if self.config["loss"] == "wmse":
+            self.criterion = self.weighted_mse
+        if self.config["loss"] == "wmae":
+            self.criterion = self.weighted_mae
 
     def get_model(self):
         print_model = True
@@ -46,14 +55,16 @@ class trainer:
             img_size=(64, 64),
             in_chans=len(self.config["in_variables"]),
             out_chans=len(self.config["out_variables"]),
-            patch_size=1,
-            embed_dim=96,
-            window_size=2,
+            patch_size=self.config["parameters"]["patch_size"],
+            embed_dim=len(self.config["in_variables"])
+            * self.config["parameters"]["patch_size"] ** 2,
+            window_size=self.config["parameters"]["window_size"],
             patch_norm=False,
             drop_path_rate=0.1,
             full_pos_embed=True,
             rel_pos=False,
-            depths=(2, 2, 4),
+            depths=tuple(map(int, self.config["parameters"]["depths"].split())),
+            num_heads=tuple(len(self.config["in_variables"]) * 2**i for i in range(4)),
         ).to(self.device, dtype=torch.get_default_dtype())
         if self.conn.isdistributed:
             model = torch.nn.parallel.DistributedDataParallel(
@@ -67,18 +78,54 @@ class trainer:
 
             summary(
                 model,
-                (config["batch_size"], len(self.config["in_variables"]), 64, 64),
+                (self.config["batch_size"], len(self.config["in_variables"]), 64, 64),
                 device=self.device,
             )
         return model
 
+    def weighted_mse(self, output, target):
+        weight = self.weight[None, :, None, None]
+        wmse = (weight * (output - target) ** 2).mean()
+        return wmse
+
+    def weighted_mae(self, output, target):
+        weight = self.weight[None, :, None, None]
+        wmae = (weight * torch.abs(output - target)).mean()
+        return wmae
+
     def train(self):
+        filepath = self.config["outdir"]
+        if ismain() and not os.path.exists(filepath):
+            os.makedirs(filepath)
+        self.config["checkpoint_path"] = filepath  # add a new entry
+        if self.config["wandblogger"]:
+            if self.conn.isdistributed:
+                run = wandb.init(
+                    dir=filepath,
+                    project="swin-flood",
+                    group=self.config["group"],
+                    entity=self.config["entity"],
+                    id=self.config["group"] + "_rank" + str(self.conn.rank),
+                    resume=("auto" if self.config["hot_start"] else None),
+                    # config=self.config["parameters"], # buggy init() changes entry type to string
+                )
+            else:
+                run = wandb.init(
+                    dir=filepath,
+                    project="swin-flood",  # config=self.config # buggy init() changes entry type to string
+                )
+            self.config["parameters"].update(
+                run.config
+            )  # wandb sweep config may override run.config
         self.current_epoch = 0
         self.best_val_metric = float("inf")
         self.model = self.get_model()
+        if self.config["wandblogger"] and not self.conn.isdistributed:
+            # track gradients
+            wandb.watch(self.model)
         self.optimizer = optim.AdamW(
             self.model.parameters(),
-            lr=self.config["TRAIN"]["BASE_LR"],
+            lr=self.config["parameters"]["base_lr"],
             amsgrad=False,
             betas=(0.9, 0.999),
             eps=1e-14,
@@ -88,26 +135,28 @@ class trainer:
             self.optimizer,
             len(self.train_dataloader),
         )
-        filepath = self.config["outdir"]
-        if ismain() and not os.path.exists(filepath):
-            os.makedirs(filepath)
-        self.config["checkpoint_path"] = filepath  # add a new entry
         if self.config["hot_start"]:
             self.restore_checkpoint(load_best=False, filepath=filepath)
-
-        self.loss_obj = nn.L1Loss()
-
-        for epoch in range(self.current_epoch, self.config["TRAIN"]["EPOCHS"]):
+        for epoch in range(self.current_epoch, self.config["parameters"]["epochs"]):
             if self.conn.isdistributed:
                 self.sampler.set_epoch(epoch)
             tr_time, tr_logs = self.train_one_epoch(epoch)
             val_time, val_logs = self.validate_one_epoch(epoch)
-            if val_logs["val_loss"] < self.best_val_metric:
-                self.best_val_metric = val_logs["val_loss"]
-                is_best = True
-            else:
-                is_best = False
+            if self.config["wandblogger"]:
+                wandb.log(
+                    {"train_loss": tr_logs["loss"], "val_loss": val_logs["val_loss"]},
+                    step=epoch,
+                )
+            if self.conn.isdistributed:
+                val_logs["val_loss"] = reduce_scalar(
+                    val_logs["val_loss"], self.device, op=dist.ReduceOp.AVG
+                )  # reduce to rank 0 by default
             if ismain():
+                if val_logs["val_loss"] < self.best_val_metric:
+                    self.best_val_metric = val_logs["val_loss"]
+                    is_best = True
+                else:
+                    is_best = False
                 state = {
                     "epoch": epoch + 1,
                     "best_val_metric": val_logs["val_loss"],
@@ -118,6 +167,8 @@ class trainer:
                     state, is_best, filepath=self.config["checkpoint_path"]
                 )
             barrier()
+        if self.config["wandblogger"] and self.conn.isdistributed:
+            wandb.finish()
 
     def save_checkpoint(self, state, is_best, filepath=".", filename="checkpoint"):
         modelfile = filepath + "/" + filename + ".pth.tar"
@@ -156,15 +207,10 @@ class trainer:
             input, target = input.to(self.device), target.to(self.device)
             self.optimizer.zero_grad()
             output = self.model(input)
-            loss = self.loss_obj(output, target)
+            loss = self.criterion(output, target)
             loss.backward()
             self.optimizer.step()
-            if self.conn.isdistributed:
-                tr_loss.append(
-                    all_reduce_scalar(loss, self.device, op=dist.ReduceOp.AVG)
-                )
-            else:
-                tr_loss.append(loss.item())
+            tr_loss.append(loss.item())
             tr_end = timeit.default_timer()
             tr_time += tr_end - tr_start
             if ismain() and (i == 0 or (i + 1) % self.print_rate == 0):
@@ -190,11 +236,6 @@ class trainer:
             )
         return tr_time, logs
 
-    def valid_weighted_mse(self, output, target, weight):
-        weight = weight[None, :, None, None]
-        wmse = (weight * (output - target) ** 2).mean()
-        return wmse
-
     def validate_one_epoch(self, epoch):
         val_time = 0
         val_loss = []
@@ -204,29 +245,28 @@ class trainer:
                 val_start = timeit.default_timer()
                 input, target = input.to(self.device), target.to(self.device)
                 output = self.model(input)
-                loss = self.loss_obj(output, target)
-                weighted_mse = self.valid_weighted_mse(
-                    output, target, torch.tensor([1, 0, 0, 0, 0], device=self.device)
-                )
-                if self.conn.isdistributed:
-                    val_loss.append(
-                        all_reduce_scalar(loss, self.device, op=dist.ReduceOp.AVG)
-                    )
-                    val_wmse.append(
-                        all_reduce_scalar(
-                            weighted_mse, self.device, op=dist.ReduceOp.AVG
-                        )
-                    )
+                if isinstance(self.criterion, nn.L1Loss):
+                    l1loss = nn.L1Loss(reduction="none")
+                    loss = l1loss(output, target)
+                    loss = torch.mean(loss, dim=(0, 2, 3))  # channel-wise losses
                 else:
-                    val_loss.append(loss.item())
-                    val_wmse.append(weighted_mse.item())
+                    loss = self.criterion(output, target)
+                weighted_mse = self.weighted_mse(output, target)
+                val_loss.append(torch.mean(loss).item())
+                val_wmse.append(weighted_mse.item())
                 val_end = timeit.default_timer()
                 val_time += val_end - val_start
                 if ismain() and (i == 0 or (i + 1) % self.print_rate == 0):
-                    print(
-                        "        [%d, %5d] |   val loss: %1.2e"
-                        % (epoch + 1, i + 1, loss.item())
-                    )
+                    if loss.dim() == 0:  # scalar
+                        print(
+                            "        [%d, %5d] |   val loss: %1.2e"
+                            % (epoch + 1, i + 1, loss.item())
+                        )
+                    else:
+                        print(
+                            "        [%d, %5d] |   val loss:" % (epoch + 1, i + 1)
+                            + "".join((" %1.2e " % x) for x in loss.cpu().numpy())
+                        )
         logs = {"val_loss": np.mean(val_loss), "val_wmse": np.mean(val_wmse)}
         if ismain():
             print(
