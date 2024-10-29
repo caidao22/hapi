@@ -61,8 +61,7 @@ class trainer:
             window_size=self.config["parameters"]["window_size"],
             patch_norm=False,
             drop_path_rate=0.1,
-            full_pos_embed=True,
-            rel_pos=False,
+            ape=True, # absolute position embedding
             depths=tuple(map(int, self.config["parameters"]["depths"].split())),
             num_heads=tuple(len(self.config["in_variables"]) * 2**i for i in range(4)),
         ).to(self.device, dtype=torch.get_default_dtype())

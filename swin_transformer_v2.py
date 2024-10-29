@@ -727,14 +727,15 @@ class SwinTransformerV2(nn.Module):
             embed_dim=embed_dim,
             norm_layer=norm_layer if self.patch_norm else None,
         )
-        num_patches = self.patch_embed.num_patches
+        # num_patches = self.patch_embed.num_patches
         patches_resolution = self.patch_embed.patches_resolution
         self.patches_resolution = patches_resolution
 
         # absolute position embedding
         if self.ape:
             self.absolute_pos_embed = nn.Parameter(
-                torch.zeros(1, num_patches, embed_dim)
+                #torch.zeros(1, num_patches, embed_dim)
+                torch.zeros(1, patches_resolution[0], patches_resolution[1], embed_dim)
             )
             trunc_normal_(self.absolute_pos_embed, std=0.02)
 
