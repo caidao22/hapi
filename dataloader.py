@@ -10,14 +10,17 @@ def get_dataloaders(
     out_channels=[0],
     split=(0.9, 0.1),
     distributed=None,
-    steps=1,
+    steps=1, # single step by default
+    dates=None,
 ):
     train_ds = ERA5Dataset(
         data_array[: int(data_array.shape[0] * split[0])],
         torch.get_default_dtype(),
         in_channels,
         out_channels,
-        dt=steps,
+        dt=1, # one step ahead
+        n_future=steps,
+        dates=dates[: int(dates.shape[0] * split[0])] if dates is not None else None,
     )
     if distributed:
         sampler = DistributedSampler(train_ds)  # shuffles by default
@@ -52,10 +55,16 @@ def get_dataloaders(
         torch.get_default_dtype(),
         in_channels=in_channels,
         out_channels=out_channels,
-        dt=steps,
+        dt=1,
+        n_future=steps,
         normalize=True,
         data_means=means,
         data_stds=stds,
+        dates=dates[
+            int(dates.shape[0] * split[0]) : int(
+                dates.shape[0] * (split[0] + split[1])
+            )
+        ] if dates is not None else None,
     )
     val_dataloader = DataLoader(
         val_ds,
@@ -79,6 +88,7 @@ class ERA5Dataset(Dataset):
         normalize=False,
         data_means=None,
         data_stds=None,
+        dates=None,
     ):
         super().__init__()
         self.data_array = torch.from_numpy(data_array).to(data_dtype)
@@ -89,6 +99,7 @@ class ERA5Dataset(Dataset):
         self.normalize = normalize
         self.means = data_means
         self.stds = data_stds
+        self.dates = dates
 
     def __len__(self):
         return self.data_array.shape[0] - self.n_future * self.dt

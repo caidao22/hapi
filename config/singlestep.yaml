@@ -1,10 +1,10 @@
-  group: flood_ex1
-  entity: hongzh
+  group: flood_multivar_1hr
   steps: 1
+  step_interval_tag: 1hr # 1hr or 6hr
   batch_size: 128
   in_variables: ['runoff', 'total_precipitation', 'total_evaporation', 'volumetric_soil_water_layer_1', 'surface_solar_radiation_downwards']
   out_variables: ['runoff', 'total_precipitation', 'total_evaporation', 'volumetric_soil_water_layer_1', 'surface_solar_radiation_downwards']
-  outdir: ./wandb_results_multivar
+  outdir: ./wandb_multivar_1hr
   hot_start: false
   restart_lr: false
   wandblogger: true
@@ -13,7 +13,7 @@
     patch_size: 4
     window_size: 4
     depths: '2 2 12'
-    epochs: 3000
+    epochs: 6000
     warmup_epochs: 5
     weight_decay: 1e-8 # unused
     base_lr: 2e-04

@@ -14,25 +14,30 @@ class inference:
     def __init__(self, config, args):
         self.config = config
         self.args = args
-        self.print_rate = 10  # frequency of printing the details
         self.device = torch.device(
-            "cuda:{}".format(self.gpu) if torch.cuda.is_available() else "cpu"
+            "cuda:0" if torch.cuda.is_available() else "cpu"
         )
         # load the data array from npz files
         load_variables = config["in_variables"]
         data_list = [[] for _ in range(len(load_variables))]
         for k in range(len(load_variables)):
             data_list[k] = np.load(
-                f"./preprocessed_data/{load_variables[k]}_2000-2002.npz"
+                f"./preprocessed_data/{load_variables[k]}_{config['step_interval_tag']}_2000-2002.npz"
             )["data"]
         data_array = np.stack(data_list, axis=1)
-        _, self.val_dataloader, _ = get_dataloaders(
+        # add meta data
+        date_lat_lon = np.load(f"./preprocessed_data/date_lat_lon_{config['step_interval_tag']}_2000-2002.npz")
+        date = date_lat_lon["date"]
+        lat = date_lat_lon["lat"]
+        lon = date_lat_lon["lon"]
+        self.train_dataloader, self.val_dataloader, _ = get_dataloaders(
             # config["batch_size"],
             1,
             data_array,
             in_channels=[*range(len(config["in_variables"]))],
             out_channels=[*range(len(config["out_variables"]))],
-            steps=config["steps"],
+            steps=1,
+            dates=date,
         )
         self.weight = torch.tensor([1, 0, 0, 0, 0], device=self.device)
         if self.config["loss"] == "l1":

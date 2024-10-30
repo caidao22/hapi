@@ -1,10 +1,10 @@
-  group: flood_ex2
-  entity: hongzh
+  group: flood_univar_1hr
   steps: 1
+  step_interval_tag: 1hr # 1hr or 6hr
   batch_size: 128
   in_variables: ['runoff']
   out_variables: ['runoff']
-  outdir: ./wandb_results_univar
+  outdir: ./wandb_univar_1hr
   hot_start: false
   restart_lr: false
   wandblogger: true
@@ -13,7 +13,7 @@
     patch_size: 8
     window_size: 8
     depths: '2 8'
-    epochs: 3000
+    epochs: 6000
     warmup_epochs: 5
     weight_decay: 1e-8 # unused
     base_lr: 2e-04

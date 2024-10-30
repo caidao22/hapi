@@ -21,7 +21,6 @@ class trainer:
     def __init__(self, config, args):
         self.config = config
         self.args = args
-        self.print_rate = 10  # frequency of printing the details
         self.conn = DistributedSetup()
         self.device = self.conn.device
         # load the data array from npz files
@@ -29,7 +28,7 @@ class trainer:
         data_list = [[] for _ in range(len(load_variables))]
         for k in range(len(load_variables)):
             data_list[k] = np.load(
-                f"./preprocessed_data/{load_variables[k]}_2000-2002.npz"
+                f"./preprocessed_data/{load_variables[k]}_{config['step_interval_tag']}_2000-2002.npz"
             )["data"]
         data_array = np.stack(data_list, axis=1)
         self.train_dataloader, self.val_dataloader, self.sampler = get_dataloaders(
@@ -38,9 +37,11 @@ class trainer:
             in_channels=[*range(len(config["in_variables"]))],
             out_channels=[*range(len(config["out_variables"]))],
             distributed=self.conn.isdistributed,
-            steps=config["steps"],
+            steps=1,
             split=(0.9, 0.1),
         )
+        self.print_rate = max(1, len(self.train_dataloader) // 4)  # frequency of printing the details
+
         self.weight = torch.tensor([1, 0, 0, 0, 0], device=self.device)
         if self.config["loss"] == "l1":
             self.criterion = nn.L1Loss()
@@ -103,7 +104,6 @@ class trainer:
                     dir=filepath,
                     project="swin-flood",
                     group=self.config["group"],
-                    entity=self.config["entity"],
                     id=self.config["group"] + "_rank" + str(self.conn.rank),
                     resume=("auto" if self.config["hot_start"] else None),
                     # config=self.config["parameters"], # buggy init() changes entry type to string
