@@ -7,12 +7,18 @@ from tqdm import tqdm
 import cartopy.crs as ccrs
 import cartopy
 import os
+import pandas as pd
 
 save_extra_info = True
 
 folder_path = "./preprocessed_data"
 if not os.path.exists(folder_path):
     os.makedirs(folder_path)
+
+# process DEM data
+dem_data = pd.read_csv("./dem_data.csv", header=None).to_numpy()
+dem_data = np.tile(dem_data[64:128, 320:384], (4384, 1, 1))
+np.savez(f"{folder_path}/dem_2000-2002.npz", data=dem_data)
 
 load_variables = [
     "runoff",

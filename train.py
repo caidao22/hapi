@@ -11,10 +11,13 @@ import wandb
 
 from lr_scheduler import build_scheduler
 from dataloader import get_dataloaders
-from swin_transformer_v2 import SwinTransformerV2
+
 import torch.distributed as dist
 from distributed import DistributedSetup, ismain, barrier, reduce_scalar
 from torch.nn.modules.utils import consume_prefix_in_state_dict_if_present
+
+from swin_transformer_rope import RoPESwinTransformer
+from swin_transformer_v2 import SwinTransformerV2
 
 
 class trainer:
@@ -40,9 +43,13 @@ class trainer:
             steps=1,
             split=(0.9, 0.1),
         )
-        self.print_rate = max(1, len(self.train_dataloader) // 4)  # frequency of printing the details
+        self.print_rate = max(
+            1, len(self.train_dataloader) // 4
+        )  # frequency of printing the details
 
-        self.weight = torch.tensor([1, 0, 0, 0, 0], device=self.device)
+        self.weight = torch.tensor(
+            [1] + [0] * (len(config["in_variables"]) - 1), device=self.device
+        )
         if self.config["loss"] == "l1":
             self.criterion = nn.L1Loss()
         if self.config["loss"] == "wmse":
@@ -52,20 +59,48 @@ class trainer:
 
     def get_model(self):
         print_model = True
-        model = SwinTransformerV2(
-            img_size=(64, 64),
-            in_chans=len(self.config["in_variables"]),
-            out_chans=len(self.config["out_variables"]),
-            patch_size=self.config["parameters"]["patch_size"],
-            embed_dim=len(self.config["in_variables"])
-            * self.config["parameters"]["patch_size"] ** 2,
-            window_size=self.config["parameters"]["window_size"],
-            patch_norm=False,
-            drop_path_rate=0.1,
-            ape=True, # absolute position embedding
-            depths=tuple(map(int, self.config["parameters"]["depths"].split())),
-            num_heads=tuple(len(self.config["in_variables"]) * 2**i for i in range(4)),
-        ).to(self.device, dtype=torch.get_default_dtype())
+        if self.config["parameters"]["model"] == "swinv2":
+            model = SwinTransformerV2(
+                img_size=(64, 64),
+                in_chans=len(self.config["in_variables"]),
+                out_chans=len(self.config["out_variables"]),
+                patch_size=self.config["parameters"]["patch_size"],
+                embed_dim=len(self.config["in_variables"])
+                * self.config["parameters"]["patch_size"] ** 2,
+                window_size=self.config["parameters"]["window_size"],
+                patch_norm=False,
+                drop_path_rate=0.1,
+                ape=True,  # absolute position embedding
+                depths=tuple(map(int, self.config["parameters"]["depths"].split())),
+                num_heads=tuple(
+                    len(self.config["in_variables"]) * 2**i for i in range(4)
+                ),
+            ).to(self.device, dtype=torch.get_default_dtype())
+        elif self.config["parameters"]["model"] == "swinrope":
+            model = RoPESwinTransformer(
+                img_size=(64, 64),
+                in_chans=len(self.config["in_variables"]),
+                out_chans=len(self.config["out_variables"]),
+                patch_size=self.config["parameters"]["patch_size"],
+                embed_dim=len(self.config["in_variables"])
+                * self.config["parameters"]["patch_size"] ** 2,
+                window_size=self.config["parameters"]["window_size"],
+                patch_norm=False,
+                drop_path_rate=0.1,
+                ape=False,  # absolute position embedding
+                depths=tuple(map(int, self.config["parameters"]["depths"].split())),
+                num_heads=tuple(
+                    len(self.config["in_variables"]) * 2**i for i in range(4)
+                ),
+                rope_theta=10.0,
+                rope_mixed=True,
+                use_rpb=False,
+            ).to(self.device, dtype=torch.get_default_dtype())
+        else:
+            raise NotImplementedError(
+                f"Unkown model: {self.config["parameters"]["model"]}"
+            )
+
         if self.conn.isdistributed:
             model = torch.nn.parallel.DistributedDataParallel(
                 model,
