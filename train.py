@@ -1,3 +1,5 @@
+#!/usr/bin/env python3
+
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -34,6 +36,7 @@ class trainer:
                 f"./preprocessed_data/{load_variables[k]}_{config['step_interval_tag']}_2000-2002.npz"
             )["data"]
         data_array = np.stack(data_list, axis=1)
+        self.grid_size = (data_array.shape[-2], data_array.shape[-1])
         self.train_dataloader, self.val_dataloader, self.sampler = get_dataloaders(
             config["batch_size"],
             data_array,
@@ -61,7 +64,7 @@ class trainer:
         print_model = True
         if self.config["parameters"]["model"] == "swinv2":
             model = SwinTransformerV2(
-                img_size=(64, 64),
+                img_size=self.grid_size,
                 in_chans=len(self.config["in_variables"]),
                 out_chans=len(self.config["out_variables"]),
                 patch_size=self.config["parameters"]["patch_size"],
@@ -78,7 +81,7 @@ class trainer:
             ).to(self.device, dtype=torch.get_default_dtype())
         elif self.config["parameters"]["model"] == "swinrope":
             model = RoPESwinTransformer(
-                img_size=(64, 64),
+                img_size=self.grid_size,
                 in_chans=len(self.config["in_variables"]),
                 out_chans=len(self.config["out_variables"]),
                 patch_size=self.config["parameters"]["patch_size"],
@@ -98,7 +101,7 @@ class trainer:
             ).to(self.device, dtype=torch.get_default_dtype())
         else:
             raise NotImplementedError(
-                f"Unkown model: {self.config["parameters"]["model"]}"
+                f"Unkown model: {self.config['parameters']['model']}"
             )
 
         if self.conn.isdistributed:
@@ -113,7 +116,12 @@ class trainer:
 
             summary(
                 model,
-                (self.config["batch_size"], len(self.config["in_variables"]), 64, 64),
+                (
+                    self.config["batch_size"],
+                    len(self.config["in_variables"]),
+                    self.grid_size[0],
+                    self.grid_size[1],
+                ),
                 device=self.device,
             )
         return model
