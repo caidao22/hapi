@@ -10,16 +10,11 @@ import os
 import pandas as pd
 
 save_extra_info = True
-regional_data = False
+regional_data = True  # George are: 64:128, 320:384
 
 folder_path = "./preprocessed_data"
 if not os.path.exists(folder_path):
     os.makedirs(folder_path)
-
-# process DEM data
-dem_data = pd.read_csv("./dem_data.csv", header=None).to_numpy()
-dem_data = np.tile(dem_data[64:128, 320:384], (4384, 1, 1))
-np.savez(f"{folder_path}/dem_2000-2002.npz", data=dem_data)
 
 load_variables = [
     "runoff",
@@ -29,7 +24,12 @@ load_variables = [
     "surface_solar_radiation_downwards",
 ]
 
-n = 1  # 1 or 6 or 12 or 24
+n = 6  # 1 or 6 or 12 or 24
+
+# process DEM data
+dem_data = pd.read_csv("./dem_data.csv", header=None).to_numpy()
+dem_data = np.tile(dem_data[17:273, 39:551], (4384, 1, 1))
+np.savez(f"{folder_path}/dem_{n}hr_2000-2002.npz", data=dem_data)
 
 data_all = [[] for _ in range(len(load_variables))]
 dates_all = []
@@ -63,9 +63,10 @@ for k in tqdm(range(len(load_variables))):
             if np.nanmin(data3d) < 0:
                 print(f"Clipping negative values for {load_variables[k]} year {2000+i}")
                 data3d = data3d.clip(0)
+            print(data3d.shape)
             if regional_data:
                 data_all[k].append(
-                    np.nan_to_num(data3d[:, 64:128, 320:384])
+                        np.nan_to_num(data3d[:, 17:273, 39:551])
                 )  # masked_invalid
             else:
                 data_all[k].append(np.nan_to_num(data3d))  # masked_invalid
@@ -84,8 +85,8 @@ for k in tqdm(range(len(load_variables))):
     if save_extra_info:
         save_extra_info = False
         if regional_data:
-            lat = ds1_slice.latitude.values[64:128]
-            lon = ds1_slice.longitude.values[320:384]
+            lat = ds1_slice.latitude.values[17:273]
+            lon = ds1_slice.longitude.values[39:551]
         else:
             lat = ds1_slice.latitude.values
             lon = ds1_slice.longitude.values
