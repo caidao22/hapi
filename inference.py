@@ -17,14 +17,29 @@ class inference:
         self.device = torch.device(
             "cuda:0" if torch.cuda.is_available() else "cpu"
         )
-        # load the data array from npz files
         load_variables = config["in_variables"]
-        data_list = [[] for _ in range(len(load_variables))]
-        for k in range(len(load_variables)):
-            data_list[k] = np.load(
+        # load the data array from npz files
+        fv = np.load(
+            f"./preprocessed_data/{load_variables[0]}_{config['step_interval_tag']}_2000-2002.npz"
+        )["data"]
+        self.grid_size = (fv.shape[-2], fv.shape[-1])
+        data_array = np.empty(
+            [fv.shape[0], len(load_variables), *fv.shape[1:]], dtype=np.float32
+        )
+        data_array[:, 0] = fv
+        self.dem_mask = None
+        if load_variables[0] == "dem":
+            self.dem_mask = torch.from_numpy(data_array[0, 0] != 0).to(
+                device=self.device
+            )
+        for k in range(1, len(load_variables)):
+            data_array[:, k] = np.load(
                 f"./preprocessed_data/{load_variables[k]}_{config['step_interval_tag']}_2000-2002.npz"
             )["data"]
-        data_array = np.stack(data_list, axis=1)
+            if load_variables[k] == "dem":
+                self.dem_mask = torch.from_numpy(data_array[0, k] != 0).to(
+                    device=self.device
+                )
         # add meta data
         date_lat_lon = np.load(f"./preprocessed_data/date_lat_lon_{config['step_interval_tag']}_2000-2002.npz")
         date = date_lat_lon["date"]
@@ -37,9 +52,12 @@ class inference:
             in_channels=[*range(len(config["in_variables"]))],
             out_channels=[*range(len(config["out_variables"]))],
             steps=1,
+            dt=3,  # corresponds to 6hr interval for 2-hourly data
             dates=date,
         )
-        self.weight = torch.tensor([1, 0, 0, 0, 0], device=self.device)
+        self.weight = torch.tensor(
+            [1] + [0] * (len(config["in_variables"]) - 1), device=self.device
+        )
         if self.config["loss"] == "l1":
             self.criterion = nn.L1Loss()
         if self.config["loss"] == "wmse":
@@ -53,7 +71,7 @@ class inference:
     def get_model(self):
         print_model = True
         model = SwinTransformerV2(
-            img_size=(64, 64),
+            img_size=self.grid_size,
             in_chans=len(self.config["in_variables"]),
             out_chans=len(self.config["out_variables"]),
             patch_size=self.config["parameters"]["patch_size"],
@@ -70,7 +88,7 @@ class inference:
             from torchinfo import summary
 
             summary(
-                model, (1, len(self.config["in_variables"]), 64, 64), device=self.device
+                model, (1, len(self.config["in_variables"]), self.grid_size[0], self.grid_size[1]), device=self.device
             )
         return model
 
@@ -110,7 +128,17 @@ class inference:
                 pred_start = timeit.default_timer()
                 input, target = input.to(self.device), target.to(self.device)
                 output = self.model(input)
+                if self.dem_mask is not None:
+                    output, target = output * self.dem_mask, target * self.dem_mask
                 loss = self.criterion(output, target)
+                if self.dem_mask is not None:
+                    # correct the loss, ignoring maksed elements
+                    loss = (
+                        loss
+                        * self.grid_size[0]
+                        * self.grid_size[1]
+                        / torch.sum(self.dem_mask)
+                    )
                 pred_loss.append(loss.item())
                 pred_end = timeit.default_timer()
                 pred_time += pred_end - pred_start

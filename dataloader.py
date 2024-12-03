@@ -1,7 +1,8 @@
 import torch
 from torch.utils.data import DataLoader, Dataset
 from torch.utils.data.distributed import DistributedSampler
-
+import numpy as np
+from distributed import all_reduce_list
 
 def get_dataloaders(
     batch_size,
@@ -10,7 +11,9 @@ def get_dataloaders(
     out_channels=[0],
     split=(0.9, 0.1),
     distributed=None,
+    device=None,
     steps=1, # single step by default
+    dt=1, # stride for generating data, e.g. dt=2 for hourly data means the data interval is 2 hours, by default we do one step ahead
     dates=None,
 ):
     train_ds = ERA5Dataset(
@@ -18,7 +21,7 @@ def get_dataloaders(
         torch.get_default_dtype(),
         in_channels,
         out_channels,
-        dt=1, # one step ahead
+        dt=dt,
         n_future=steps,
         dates=dates[: int(dates.shape[0] * split[0])] if dates is not None else None,
     )
@@ -37,6 +40,9 @@ def get_dataloaders(
     for img, _, _ in train_dataloader:
         img = img.view(img.shape[0], img.shape[1], -1)
         means = means + img.mean(2).sum(0)
+    if distributed:
+        with torch.no_grad():
+            means = torch.tensor(all_reduce_list(means.to(device), device=device))
     means = means / len(train_dataloader.dataset)
     stds = torch.zeros(len(in_channels))
     for img, _, _ in train_dataloader:
@@ -44,6 +50,9 @@ def get_dataloaders(
         stds = (
             stds + ((img - means.unsqueeze(1)) ** 2).sum([0, 2]) / img.shape[-1]
         )  # try to avoid overflow
+    if distributed:
+        with torch.no_grad():
+            stds = torch.tensor(all_reduce_list(stds.to(device), device=device))
     stds = torch.sqrt(stds / len(train_dataloader.dataset))
     train_ds.set_means_stds(means, stds)
     val_ds = ERA5Dataset(
@@ -55,7 +64,7 @@ def get_dataloaders(
         torch.get_default_dtype(),
         in_channels=in_channels,
         out_channels=out_channels,
-        dt=1,
+        dt=dt,
         n_future=steps,
         normalize=True,
         data_means=means,
@@ -66,10 +75,15 @@ def get_dataloaders(
             )
         ] if dates is not None else None,
     )
+    if distributed:
+        sampler = DistributedSampler(val_ds)  # shuffles by default
+    else:
+        sampler = None
     val_dataloader = DataLoader(
         val_ds,
         batch_size=batch_size,
-        shuffle=True,
+        shuffle=(sampler is None),
+        sampler=sampler,
         pin_memory=torch.cuda.is_available(),
     )
     return train_dataloader, val_dataloader, sampler

@@ -28,22 +28,38 @@ class trainer:
         self.args = args
         self.conn = DistributedSetup()
         self.device = self.conn.device
-        # load the data array from npz files
         load_variables = config["in_variables"]
-        data_list = [[] for _ in range(len(load_variables))]
-        for k in range(len(load_variables)):
-            data_list[k] = np.load(
+        # load the data array from npz files
+        fv = np.load(
+            f"./preprocessed_data/{load_variables[0]}_{config['step_interval_tag']}_2000-2002.npz"
+        )["data"]
+        self.grid_size = (fv.shape[-2], fv.shape[-1])
+        data_array = np.empty(
+            [fv.shape[0], len(load_variables), *fv.shape[1:]], dtype=np.float32
+        )
+        data_array[:, 0] = fv
+        self.dem_mask = None
+        if load_variables[0] == "dem":
+            self.dem_mask = torch.from_numpy(data_array[0, 0] != 0).to(
+                device=self.device
+            )
+        for k in range(1, len(load_variables)):
+            data_array[:, k] = np.load(
                 f"./preprocessed_data/{load_variables[k]}_{config['step_interval_tag']}_2000-2002.npz"
             )["data"]
-        data_array = np.stack(data_list, axis=1)
-        self.grid_size = (data_array.shape[-2], data_array.shape[-1])
+            if load_variables[k] == "dem":
+                self.dem_mask = torch.from_numpy(data_array[0, k] != 0).to(
+                    device=self.device
+                )
         self.train_dataloader, self.val_dataloader, self.sampler = get_dataloaders(
             config["batch_size"],
             data_array,
             in_channels=[*range(len(config["in_variables"]))],
             out_channels=[*range(len(config["out_variables"]))],
             distributed=self.conn.isdistributed,
+            device=self.conn.device,
             steps=1,
+            dt=3,  # corresponds to 6hr interval for 2-hourly data
             split=(0.9, 0.1),
         )
         self.print_rate = max(
@@ -148,7 +164,7 @@ class trainer:
                     project="swin-flood",
                     group=self.config["group"],
                     id=self.config["group"] + "_rank" + str(self.conn.rank),
-                    resume=("auto" if self.config["hot_start"] else None),
+                    resume=("allow" if self.config["hot_start"] else None),
                     # config=self.config["parameters"], # buggy init() changes entry type to string
                 )
             else:
@@ -249,7 +265,17 @@ class trainer:
             input, target = input.to(self.device), target.to(self.device)
             self.optimizer.zero_grad()
             output = self.model(input)
+            if self.dem_mask is not None:
+                output, target = output * self.dem_mask, target * self.dem_mask
             loss = self.criterion(output, target)
+            if self.dem_mask is not None:
+                # correct the loss, ignoring maksed elements
+                loss = (
+                    loss
+                    * self.grid_size[0]
+                    * self.grid_size[1]
+                    / torch.sum(self.dem_mask)
+                )
             loss.backward()
             self.optimizer.step()
             tr_loss.append(loss.item())
@@ -287,6 +313,8 @@ class trainer:
                 val_start = timeit.default_timer()
                 input, target = input.to(self.device), target.to(self.device)
                 output = self.model(input)
+                if self.dem_mask is not None:
+                    output, target = output * self.dem_mask, target * self.dem_mask
                 if isinstance(self.criterion, nn.L1Loss):
                     l1loss = nn.L1Loss(reduction="none")
                     loss = l1loss(output, target)
@@ -294,6 +322,20 @@ class trainer:
                 else:
                     loss = self.criterion(output, target)
                 weighted_mse = self.weighted_mse(output, target)
+                if self.dem_mask is not None:
+                    # correct the loss and the weighted mse, ignoring maksed elements
+                    loss = (
+                        loss
+                        * self.grid_size[0]
+                        * self.grid_size[1]
+                        / torch.sum(self.dem_mask)
+                    )
+                    weighted_mse = (
+                        weighted_mse
+                        * self.grid_size[0]
+                        * self.grid_size[1]
+                        / torch.sum(self.dem_mask)
+                    )
                 val_loss.append(torch.mean(loss).item())
                 val_wmse.append(weighted_mse.item())
                 val_end = timeit.default_timer()

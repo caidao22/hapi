@@ -24,11 +24,11 @@ load_variables = [
     "surface_solar_radiation_downwards",
 ]
 
-n = 6  # 1 or 6 or 12 or 24
+n = 2  # step size in the data
 
 # process DEM data
-dem_data = pd.read_csv("./dem_data.csv", header=None).to_numpy()
-dem_data = np.tile(dem_data[17:273, 39:551], (4384, 1, 1))
+dem_data = np.nan_to_num(pd.read_csv("./dem_data.csv", header=None).to_numpy())
+dem_data = np.tile(dem_data[17:273, 39:551], (24 // n * (3 * 365+1), 1, 1)) # 3 years
 np.savez(f"{folder_path}/dem_{n}hr_2000-2002.npz", data=dem_data)
 
 data_all = [[] for _ in range(len(load_variables))]
