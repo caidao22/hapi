@@ -44,7 +44,7 @@ class DistributedSetup:
 
 
 def all_reduce_list(data, device, op=dist.ReduceOp.SUM, average=False):
-    data_tensor = torch.tensor(data, device=device)
+    data_tensor = torch.as_tensor(data, device=device)
     dist.all_reduce(data_tensor, op=op)
     if op == dist.ReduceOp.SUM and average:
         data_tensor = data_tensor / dist.get_world_size()
@@ -53,19 +53,13 @@ def all_reduce_list(data, device, op=dist.ReduceOp.SUM, average=False):
 
 
 def all_reduce_scalar(s, device, op=dist.ReduceOp.MAX):
-    if torch.is_tensor(s):
-        s_tensor = s.to(device)
-    else:
-        s_tensor = torch.tensor(s, device=device)
+    s_tensor = torch.as_tensor(s, device=device)
     dist.all_reduce(s_tensor, op=op)
     return s_tensor.item()
 
 
 def reduce_scalar(s, device, rank=0, op=dist.ReduceOp.MAX):
-    if torch.is_tensor(s):
-        s_tensor = s.to(device)
-    else:
-        s_tensor = torch.tensor(s, device=device)
+    s_tensor = torch.as_tensor(s, device=device)
     dist.reduce(s_tensor, rank, op=op)
     return s_tensor.item()
 
