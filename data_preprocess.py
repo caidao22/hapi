@@ -29,7 +29,7 @@ n = 2  # step size in the data
 # process DEM data
 dem_data = np.nan_to_num(pd.read_csv("./dem_data.csv", header=None).to_numpy())
 dem_data = np.tile(dem_data[17:273, 39:551], (24 // n * (3 * 365+1), 1, 1)) # 3 years
-np.savez(f"{folder_path}/dem_{n}hr_2000-2002.npz", data=dem_data)
+np.save(f"{folder_path}/dem_{n}hr_2000-2002.npy", dem_data)
 
 data_all = [[] for _ in range(len(load_variables))]
 dates_all = []
@@ -93,15 +93,12 @@ for k in tqdm(range(len(load_variables))):
         date = np.concatenate(dates_all)
     dshape = data_all[k][-1].shape
     data_all[k] = np.concatenate(data_all[k]).reshape(-1, dshape[-2], dshape[-1])
-    np.savez(
-        f"{folder_path}/{load_variables[k]}_{n}hr_2000-2002.npz", data=data_all[k]
+    np.save(
+        f"{folder_path}/{load_variables[k]}_{n}hr_2000-2002.npy", data_all[k]
     )
     if dates_all:
-        np.savez(
-            f"{folder_path}/date_lat_lon_{n}hr_2000-2002.npz",
-            date=date,
-            lat=lat,
-            lon=lon,
-        )
+        np.save(f"{folder_path}/date_{n}hr_2000-2002.npy", date)
+        np.save(f"{folder_path}/lat_{n}hr_2000-2002.npy", lat)
+        np.save(f"{folder_path}/lon_{n}hr_2000-2002.npy", lon)
 # data_all = np.stack(data_all, axis=1)
 # np.savez('data_2000-2002.npz',data=data_all)

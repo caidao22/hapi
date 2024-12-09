@@ -18,10 +18,10 @@ class inference:
             "cuda:0" if torch.cuda.is_available() else "cpu"
         )
         load_variables = config["in_variables"]
-        # load the data array from npz files
+        # load the data array from npy files
         fv = np.load(
-            f"./preprocessed_data/{load_variables[0]}_{config['step_interval_tag']}_2000-2002.npz"
-        )["data"]
+            f"./preprocessed_data/{load_variables[0]}_{config['step_interval_tag']}_2000-2002.npy"
+        )
         self.grid_size = (fv.shape[-2], fv.shape[-1])
         data_array = np.empty(
             [fv.shape[0], len(load_variables), *fv.shape[1:]], dtype=np.float32
@@ -34,18 +34,18 @@ class inference:
             )
         for k in range(1, len(load_variables)):
             data_array[:, k] = np.load(
-                f"./preprocessed_data/{load_variables[k]}_{config['step_interval_tag']}_2000-2002.npz"
-            )["data"]
+                f"./preprocessed_data/{load_variables[k]}_{config['step_interval_tag']}_2000-2002.npy"
+            )
             if load_variables[k] == "dem":
                 self.dem_mask = torch.from_numpy(data_array[0, k] != 0).to(
                     device=self.device
                 )
         # add meta data
-        date_lat_lon = np.load(f"./preprocessed_data/date_lat_lon_{config['step_interval_tag']}_2000-2002.npz")
-        date = date_lat_lon["date"]
-        lat = date_lat_lon["lat"]
-        lon = date_lat_lon["lon"]
-        self.train_dataloader, self.val_dataloader, _ = get_dataloaders(
+        date = np.load(f"./preprocessed_data/date_{config['step_interval_tag']}_2000-2002.npy")
+        lat = np.load(f"./preprocessed_data/lat_{config['step_interval_tag']}_2000-2002.npy")
+        lon = np.load(f"./preprocessed_data/lon_{config['step_interval_tag']}_2000-2002.npy")
+
+        self.train_dataloader, self.val_dataloader, _, _ = get_dataloaders(
             # config["batch_size"],
             1,
             data_array,
@@ -65,7 +65,7 @@ class inference:
         if self.config["loss"] == "wmae":
             self.criterion = self.weighted_mae
         self.model = self.get_model()
-        self.restore_checkpoint(load_best=True, filepath=self.config["outdir"])
+        self.restore_checkpoint(load_best=False, filepath=self.config["outdir"])
         self.model.eval()
 
     def get_model(self):

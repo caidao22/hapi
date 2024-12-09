@@ -29,10 +29,10 @@ class trainer:
         self.conn = DistributedSetup()
         self.device = self.conn.device
         load_variables = config["in_variables"]
-        # load the data array from npz files
+        # load the data array from npy files
         fv = np.load(
-            f"./preprocessed_data/{load_variables[0]}_{config['step_interval_tag']}_2000-2002.npz"
-        )["data"]
+            f"./preprocessed_data/{load_variables[0]}_{config['step_interval_tag']}_2000-2002.npy"
+        )
         self.grid_size = (fv.shape[-2], fv.shape[-1])
         data_array = np.empty(
             [fv.shape[0], len(load_variables), *fv.shape[1:]], dtype=np.float32
@@ -45,8 +45,8 @@ class trainer:
             )
         for k in range(1, len(load_variables)):
             data_array[:, k] = np.load(
-                f"./preprocessed_data/{load_variables[k]}_{config['step_interval_tag']}_2000-2002.npz"
-            )["data"]
+                f"./preprocessed_data/{load_variables[k]}_{config['step_interval_tag']}_2000-2002.npy"
+            )
             if load_variables[k] == "dem":
                 self.dem_mask = torch.from_numpy(data_array[0, k] != 0).to(
                     device=self.device
