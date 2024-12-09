@@ -26,14 +26,14 @@ def get_dataloaders(
         dates=dates[: int(dates.shape[0] * split[0])] if dates is not None else None,
     )
     if distributed:
-        sampler = DistributedSampler(train_ds)  # shuffles by default
+        train_sampler = DistributedSampler(train_ds)  # shuffles by default
     else:
-        sampler = None
+        train_sampler = None
     train_dataloader = DataLoader(
         train_ds,
         batch_size=batch_size,
-        shuffle=(sampler is None),
-        sampler=sampler,
+        shuffle=(train_sampler is None),
+        sampler=train_sampler,
         pin_memory=torch.cuda.is_available(),
     )
     means = torch.zeros(len(in_channels))
@@ -76,17 +76,17 @@ def get_dataloaders(
         ] if dates is not None else None,
     )
     if distributed:
-        sampler = DistributedSampler(val_ds)  # shuffles by default
+        val_sampler = DistributedSampler(val_ds)  # shuffles by default
     else:
-        sampler = None
+        val_sampler = None
     val_dataloader = DataLoader(
         val_ds,
         batch_size=batch_size,
-        shuffle=(sampler is None),
-        sampler=sampler,
+        shuffle=(val_sampler is None),
+        sampler=val_sampler,
         pin_memory=torch.cuda.is_available(),
     )
-    return train_dataloader, val_dataloader, sampler
+    return train_dataloader, val_dataloader, train_sampler, val_sampler
 
 
 class ERA5Dataset(Dataset):

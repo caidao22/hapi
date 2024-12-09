@@ -51,7 +51,7 @@ class trainer:
                 self.dem_mask = torch.from_numpy(data_array[0, k] != 0).to(
                     device=self.device
                 )
-        self.train_dataloader, self.val_dataloader, self.sampler = get_dataloaders(
+        self.train_dataloader, self.val_dataloader, self.train_sampler, self.val_sampler = get_dataloaders(
             config["batch_size"],
             data_array,
             in_channels=[*range(len(config["in_variables"]))],
@@ -197,7 +197,8 @@ class trainer:
             self.restore_checkpoint(load_best=False, filepath=filepath)
         for epoch in range(self.current_epoch, self.config["parameters"]["epochs"]):
             if self.conn.isdistributed:
-                self.sampler.set_epoch(epoch)
+                self.train_sampler.set_epoch(epoch)
+                self.val_sampler.set_epoch(epoch)
             tr_time, tr_logs = self.train_one_epoch(epoch)
             val_time, val_logs = self.validate_one_epoch(epoch)
             if self.config["wandblogger"]:
