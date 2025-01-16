@@ -198,19 +198,27 @@ class trainer:
         for epoch in range(self.current_epoch, self.config["parameters"]["epochs"]):
             if self.conn.isdistributed:
                 self.train_sampler.set_epoch(epoch)
-                self.val_sampler.set_epoch(epoch)
+                if not self.config["no_validation"]:
+                    self.val_sampler.set_epoch(epoch)
             tr_time, tr_logs = self.train_one_epoch(epoch)
-            val_time, val_logs = self.validate_one_epoch(epoch)
+            if not self.config["no_validation"]:
+                val_time, val_logs = self.validate_one_epoch(epoch)
             if self.config["wandblogger"]:
-                wandb.log(
-                    {"train_loss": tr_logs["loss"], "val_loss": val_logs["val_loss"]},
-                    step=epoch,
-                )
-            if self.conn.isdistributed:
+                if not self.config["no_validation"]:
+                    wandb.log(
+                        {
+                            "train_loss": tr_logs["loss"],
+                            "val_loss": val_logs["val_loss"],
+                        },
+                        step=epoch,
+                    )
+                else:
+                    wandb.log({"train_loss": tr_logs["loss"]}, step=epoch)
+            if self.conn.isdistributed and not self.config["no_validation"]:
                 val_logs["val_loss"] = reduce_scalar(
                     val_logs["val_loss"], self.device, op=dist.ReduceOp.AVG
                 )  # reduce to rank 0 by default
-            if ismain():
+            if ismain() and not self.config["no_validation"]:
                 if val_logs["val_loss"] < self.best_val_metric:
                     self.best_val_metric = val_logs["val_loss"]
                     is_best = True

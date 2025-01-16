@@ -8,6 +8,7 @@
   hot_start: false
   restart_lr: false
   wandblogger: true
+  no_validation: false
   loss: wmae # l1 or wmse or wmae
   parameters:
     model: swinrope # swinv2 or swinrope. swinv2 uses ape. swinrope uses rope 

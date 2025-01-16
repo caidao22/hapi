@@ -20,12 +20,12 @@ sweep_configuration = {
     "name": "sweep-grid",
     "metric": {
         "goal": "minimize",
-        "name": "val_loss",
+        "name": "train_loss", # train_loss or val_loss
     },
     "parameters": {
-        "epochs": {"value": 20},
+        "epochs": {"value": 2},
         "patch_size": {"values": [1, 2, 4, 8]},
-        "window_size": {"values": [2, 4, 8, 16]},
+        "window_size": {"values": [8, 4, 2]},
         "depths": {
             "values": ["4", "8", "12", "2 4", "2 8", "2 12", "2 2 4", "2 2 8", "2 2 12", "2 2 4 2", "2 2 8 2", "2 2 12 2"]
         },
