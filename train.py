@@ -31,27 +31,41 @@ class trainer:
         load_variables = config["in_variables"]
         # load the data array from npy files
         fv = np.load(
-            f"./preprocessed_data/{load_variables[0]}_{config['step_interval_tag']}_2000-2002.npy"
+            f"/lcrc/project/generative_hydrology/hongzh/{load_variables[0]}_{config['step_interval_tag']}_2000-2019.npy"
         )
         self.grid_size = (fv.shape[-2], fv.shape[-1])
-        data_array = np.empty(
-            [fv.shape[0], len(load_variables), *fv.shape[1:]], dtype=np.float32
-        )
-        data_array[:, 0] = fv
+        if "mmap_file" in config and config["mmap_file"]:
+            data_array = np.memmap(
+                config["mmap_file"],
+                dtype=np.float32,
+                mode="w+",
+                shape=(len(load_variables), *fv.shape),
+            )
+        else:
+            data_array = np.empty(
+                [len(load_variables), *fv.shape], dtype=np.float32
+            )
+        data_array[0] = fv
         self.dem_mask = None
         if load_variables[0] == "dem":
             self.dem_mask = torch.from_numpy(data_array[0, 0] != 0).to(
                 device=self.device
             )
         for k in range(1, len(load_variables)):
-            data_array[:, k] = np.load(
-                f"./preprocessed_data/{load_variables[k]}_{config['step_interval_tag']}_2000-2002.npy"
+            fv = np.load(
+                f"/lcrc/project/generative_hydrology/hongzh/{load_variables[k]}_{config['step_interval_tag']}_2000-2019.npy"
             )
+            data_array[k] = fv
             if load_variables[k] == "dem":
-                self.dem_mask = torch.from_numpy(data_array[0, k] != 0).to(
+                self.dem_mask = torch.from_numpy(data_array[k, 0] != 0).to(
                     device=self.device
                 )
-        self.train_dataloader, self.val_dataloader, self.train_sampler, self.val_sampler = get_dataloaders(
+        (
+            self.train_dataloader,
+            self.val_dataloader,
+            self.train_sampler,
+            self.val_sampler,
+        ) = get_dataloaders(
             config["batch_size"],
             data_array,
             in_channels=[*range(len(config["in_variables"]))],

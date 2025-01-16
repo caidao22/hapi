@@ -12,7 +12,8 @@ import pandas as pd
 save_extra_info = True
 regional_data = True  # George are: 64:128, 320:384
 
-folder_path = "./preprocessed_data"
+# folder_path = "./preprocessed_data"
+folder_path = "/lcrc/project/generative_hydrology/hongzh"
 if not os.path.exists(folder_path):
     os.makedirs(folder_path)
 
@@ -25,16 +26,19 @@ load_variables = [
 ]
 
 n = 2  # step size in the data
+years = 20  # range of the data
 
 # process DEM data
 dem_data = np.nan_to_num(pd.read_csv("./dem_data.csv", header=None).to_numpy())
-dem_data = np.tile(dem_data[17:273, 39:551], (24 // n * (3 * 365+1), 1, 1)) # 3 years
-np.save(f"{folder_path}/dem_{n}hr_2000-2002.npy", dem_data)
+dem_data = np.tile(
+    dem_data[17:273, 39:551], (24 // n * (years * 365 + 1 + (years - 1) // 4), 1, 1)
+)  # leap year has 366 days, 2000 is the first leap year in the selected time interval
+np.save(f"{folder_path}/dem_{n}hr_2000-2019.npy", dem_data.astype(np.float32))
 
-data_all = [[] for _ in range(len(load_variables))]
-dates_all = []
 for k in tqdm(range(len(load_variables))):
-    for i in tqdm(range(3), leave=False):
+    data_list = []
+    dates_list = []
+    for i in tqdm(range(years), leave=False):
         ds1 = xr.load_dataset(
             f"/lcrc/project/generative_hydrology/flood_model/data/COPERNICUS_DATA/{load_variables[k]}/{load_variables[k]}_{2000+i}.grib",
             engine="cfgrib",
@@ -65,13 +69,12 @@ for k in tqdm(range(len(load_variables))):
                 data3d = data3d.clip(0)
             print(data3d.shape)
             if regional_data:
-                data_all[k].append(
-                        np.nan_to_num(data3d[:, 17:273, 39:551])
+                data_list.append(
+                    np.nan_to_num(data3d[:, 17:273, 39:551])
                 )  # masked_invalid
             else:
-                data_all[k].append(np.nan_to_num(data3d))  # masked_invalid
+                data_list.append(np.nan_to_num(data3d))  # masked_invalid
 
-            ## full_data[k].append(np.ma.masked_invalid(ds1[var].data[1:]))
             if save_extra_info:
                 if ds1_slice.step.ndim != 0:
                     dates_one_year = [
@@ -81,7 +84,7 @@ for k in tqdm(range(len(load_variables))):
                     ]
                 else:
                     dates_one_year = ds1_slice.time.values[::n]
-                dates_all.append(dates_one_year)
+                dates_list.append(dates_one_year)
     if save_extra_info:
         save_extra_info = False
         if regional_data:
@@ -90,15 +93,20 @@ for k in tqdm(range(len(load_variables))):
         else:
             lat = ds1_slice.latitude.values
             lon = ds1_slice.longitude.values
-        date = np.concatenate(dates_all)
-    dshape = data_all[k][-1].shape
-    data_all[k] = np.concatenate(data_all[k]).reshape(-1, dshape[-2], dshape[-1])
+        date = np.concatenate(dates_list)
+    dshape = data_list[-1].shape
+    data_all = np.concatenate(data_list).reshape(-1, dshape[-2], dshape[-1])
+    if dates_list:
+        np.save(
+            f"{folder_path}/date_{n}hr_2000-{2000+years-1}.npy", date
+        )
+        np.save(
+            f"{folder_path}/lat_{n}hr_2000-{2000+years-1}.npy", lat.astype(np.float32)
+        )
+        np.save(
+            f"{folder_path}/lon_{n}hr_2000-{2000+years-1}.npy", lon.astype(np.float32)
+        )
     np.save(
-        f"{folder_path}/{load_variables[k]}_{n}hr_2000-2002.npy", data_all[k]
+        f"{folder_path}/{load_variables[k]}_{n}hr_2000-{2000+years-1}.npy",
+        data_all.astype(np.float32),
     )
-    if dates_all:
-        np.save(f"{folder_path}/date_{n}hr_2000-2002.npy", date)
-        np.save(f"{folder_path}/lat_{n}hr_2000-2002.npy", lat)
-        np.save(f"{folder_path}/lon_{n}hr_2000-2002.npy", lon)
-# data_all = np.stack(data_all, axis=1)
-# np.savez('data_2000-2002.npz',data=data_all)

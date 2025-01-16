@@ -4,20 +4,21 @@ from torch.utils.data.distributed import DistributedSampler
 import numpy as np
 from distributed import all_reduce_list
 
+
 def get_dataloaders(
     batch_size,
-    data_array,
+    data_array,  # (C, B, H, W)
     in_channels=[0],
     out_channels=[0],
     split=(0.9, 0.1),
     distributed=None,
     device=None,
-    steps=1, # single step by default
-    dt=1, # stride for generating data, e.g. dt=2 for hourly data means the data interval is 2 hours, by default we do one step ahead
+    steps=1,  # single step by default
+    dt=1,  # stride for generating data, e.g. dt=2 for hourly data means the data interval is 2 hours, by default we do one step ahead
     dates=None,
 ):
     train_ds = ERA5Dataset(
-        data_array[: int(data_array.shape[0] * split[0])],
+        data_array[:, : int(data_array.shape[1] * split[0])],
         torch.get_default_dtype(),
         in_channels,
         out_channels,
@@ -57,9 +58,10 @@ def get_dataloaders(
     train_ds.set_means_stds(means, stds)
     val_ds = ERA5Dataset(
         data_array[
-            int(data_array.shape[0] * split[0]) : int(
-                data_array.shape[0] * (split[0] + split[1])
-            )
+            :,
+            int(data_array.shape[1] * split[0]) : int(
+                data_array.shape[1] * (split[0] + split[1])
+            ),
         ],
         torch.get_default_dtype(),
         in_channels=in_channels,
@@ -69,11 +71,15 @@ def get_dataloaders(
         normalize=True,
         data_means=means,
         data_stds=stds,
-        dates=dates[
-            int(dates.shape[0] * split[0]) : int(
-                dates.shape[0] * (split[0] + split[1])
-            )
-        ] if dates is not None else None,
+        dates=(
+            dates[
+                int(dates.shape[0] * split[0]) : int(
+                    dates.shape[0] * (split[0] + split[1])
+                )
+            ]
+            if dates is not None
+            else None
+        ),
     )
     if distributed:
         val_sampler = DistributedSampler(val_ds)  # shuffles by default
@@ -105,7 +111,8 @@ class ERA5Dataset(Dataset):
         dates=None,
     ):
         super().__init__()
-        self.data_array = torch.from_numpy(data_array).to(data_dtype)
+        self.data_array = np.swapaxes(data_array, 0, 1)  # (C, B, H, W) -> (B, C, H, W)
+        self.data_dtype = data_dtype
         self.dt = dt
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -119,11 +126,15 @@ class ERA5Dataset(Dataset):
         return self.data_array.shape[0] - self.n_future * self.dt
 
     def __getitem__(self, index):
-        input_field = self.data_array[index, self.in_channels]
-        target_field = self.data_array[
-            index + self.dt : index + self.dt * (self.n_future + 1) : self.dt,
-            self.out_channels,
-        ]
+        input_field = torch.from_numpy(self.data_array[index, self.in_channels]).to(
+            self.data_dtype
+        )
+        target_field = torch.from_numpy(
+            self.data_array[
+                index + self.dt : index + self.dt * (self.n_future + 1) : self.dt,
+                self.out_channels,
+            ]
+        ).to(self.data_dtype)
         target_field = target_field.reshape((-1,) + target_field.shape[2:])
         if self.normalize:
             input_field = self._normalize(input_field, self.in_channels)
