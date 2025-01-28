@@ -70,9 +70,14 @@ def ismain():
     except:
         return True
 
-
-def barrier():
+def islocalmain():
     try:
-        dist.barrier()
+        return int(os.environ["LOCAL_RANK"]) == 0
+    except:
+        return True
+
+def barrier(device_ids=None):
+    try:
+        dist.barrier(device_ids=device_ids)
     except:
         pass

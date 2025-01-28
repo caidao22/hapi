@@ -10,8 +10,20 @@ from dataloader import get_dataloaders
 from swin_transformer_v2 import SwinTransformerV2
 
 
+def copy_large(fv, k, mmap_file, shape, iterations=4):
+    """Take multiple iterations to copy from a large array to a memmapped array to save memory consumption."""
+    ind = np.round(np.linspace(0, fv.shape[0], iterations + 1)).astype(int)
+    for i in range(iterations):
+        data_array = np.memmap(
+            mmap_file,
+            dtype=np.float32,
+            mode="r+",
+            shape=shape,
+        )
+        data_array[k, ind[i] : ind[i + 1]] = fv[ind[i] : ind[i + 1]]
+
 class inference:
-    def __init__(self, config, args):
+    def __init__(self, config, args, reuse_mmap=False):
         self.config = config
         self.args = args
         self.device = torch.device(
@@ -19,32 +31,57 @@ class inference:
         )
         load_variables = config["in_variables"]
         # load the data array from npy files
-        fv = np.load(
-            f"./preprocessed_data/{load_variables[0]}_{config['step_interval_tag']}_2000-2002.npy"
-        )
+        # fv = np.load(
+        #     f"./preprocessed_data/{load_variables[0]}_{config['step_interval_tag']}_2000-2002.npy"
+        # )
+        fv = np.load(f"/lcrc/project/generative_hydrology/hongzh/{load_variables[0]}_{config['step_interval_tag']}_2000-2019.npy", mmap_mode='r') # read shape without loading the file
         self.grid_size = (fv.shape[-2], fv.shape[-1])
-        data_array = np.empty(
-            [fv.shape[0], len(load_variables), *fv.shape[1:]], dtype=np.float32
-        )
-        data_array[:, 0] = fv
+        if "mmap_file" in config and config["mmap_file"]:
+            if not reuse_mmap:
+                if os.path.exists(config["mmap_file"]):
+                    print("removing old mmap")
+                    os.remove(config["mmap_file"])
+                data_array = np.memmap(
+                    config["mmap_file"],
+                    dtype=np.float32,
+                    mode="w+",
+                    shape=(len(load_variables), *fv.shape),
+                )
+        else:
+            data_array = np.empty(
+                [len(load_variables), *fv.shape], dtype=np.float32
+            )
+        if "mmap_file" in config and config["mmap_file"] and reuse_mmap:
+            pass
+        else:
+            for k in range(len(load_variables)):
+                # fv = np.load(
+                #     f"./preprocessed_data/{load_variables[k]}_{config['step_interval_tag']}_2000-2002.npy"
+                # )
+                fv = np.load(f"/lcrc/project/generative_hydrology/hongzh/{load_variables[k]}_{config['step_interval_tag']}_2000-2019.npy")
+                print("done loading ", k)
+                data_array[k,:] = fv[:]
+                # copy_large(fv, k, config["mmap_file"], (len(load_variables), *fv.shape))
+        if "mmap_file" in config and config["mmap_file"]:
+            data_array = np.memmap(
+                config["mmap_file"],
+                dtype=np.float32,
+                mode="r",
+                shape=(len(load_variables), *fv.shape),
+            )
         self.dem_mask = None
-        if load_variables[0] == "dem":
-            self.dem_mask = torch.from_numpy(data_array[0, 0] != 0).to(
+        if "dem" in load_variables:
+            self.dem_mask = torch.from_numpy(data_array[load_variables.index("dem"), 0] != 0).to(
                 device=self.device
             )
-        for k in range(1, len(load_variables)):
-            data_array[:, k] = np.load(
-                f"./preprocessed_data/{load_variables[k]}_{config['step_interval_tag']}_2000-2002.npy"
-            )
-            if load_variables[k] == "dem":
-                self.dem_mask = torch.from_numpy(data_array[0, k] != 0).to(
-                    device=self.device
-                )
         # add meta data
-        date = np.load(f"./preprocessed_data/date_{config['step_interval_tag']}_2000-2002.npy")
-        lat = np.load(f"./preprocessed_data/lat_{config['step_interval_tag']}_2000-2002.npy")
-        lon = np.load(f"./preprocessed_data/lon_{config['step_interval_tag']}_2000-2002.npy")
-
+        # date = np.load(f"./preprocessed_data/date_{config['step_interval_tag']}_2000-2002.npy")
+        # lat = np.load(f"./preprocessed_data/lat_{config['step_interval_tag']}_2000-2002.npy")
+        # lon = np.load(f"./preprocessed_data/lon_{config['step_interval_tag']}_2000-2002.npy")
+        date = np.load(f"/lcrc/project/generative_hydrology/hongzh/date_{config['step_interval_tag']}_2000-2019.npy")
+        lat = np.load(f"/lcrc/project/generative_hydrology/hongzh/lat_{config['step_interval_tag']}_2000-2019.npy")
+        lon = np.load(f"/lcrc/project/generative_hydrology/hongzh/lon_{config['step_interval_tag']}_2000-2019.npy")
+        print("finished loading data")
         self.train_dataloader, self.val_dataloader, _, _ = get_dataloaders(
             # config["batch_size"],
             1,
@@ -55,6 +92,7 @@ class inference:
             dt=3,  # corresponds to 6hr interval for 2-hourly data
             dates=date,
         )
+        print("finished creating dataset")
         self.weight = torch.tensor(
             [1] + [0] * (len(config["in_variables"]) - 1), device=self.device
         )
@@ -65,7 +103,8 @@ class inference:
         if self.config["loss"] == "wmae":
             self.criterion = self.weighted_mae
         self.model = self.get_model()
-        self.restore_checkpoint(load_best=False, filepath=self.config["outdir"])
+        self.restore_checkpoint(load_best=True, filepath=self.config["outdir"])
+        print("finished loading checkpoint")
         self.model.eval()
 
     def get_model(self):

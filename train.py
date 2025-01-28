@@ -15,7 +15,7 @@ from lr_scheduler import build_scheduler
 from dataloader import get_dataloaders
 
 import torch.distributed as dist
-from distributed import DistributedSetup, ismain, barrier, reduce_scalar
+from distributed import DistributedSetup, ismain, islocalmain, barrier, reduce_scalar, all_reduce_scalar
 from torch.nn.modules.utils import consume_prefix_in_state_dict_if_present
 
 from swin_transformer_rope import RoPESwinTransformer
@@ -31,35 +31,51 @@ class trainer:
         load_variables = config["in_variables"]
         # load the data array from npy files
         fv = np.load(
-            f"/lcrc/project/generative_hydrology/hongzh/{load_variables[0]}_{config['step_interval_tag']}_2000-2019.npy"
-        )
+            f"{config['inputdir']}/{load_variables[0]}_{config['step_interval_tag']}_2000-2019.npy",
+            mmap_mode="r",
+        )  # read shape without loading the file
         self.grid_size = (fv.shape[-2], fv.shape[-1])
         if "mmap_file" in config and config["mmap_file"]:
+            # when using mmap, only one process from each node needs to write into the file
+            if islocalmain():
+                if os.path.exists(config["mmap_file"]):
+                    print("removing ", config["mmap_file"])
+                    os.remove(config["mmap_file"])
+                data_array = np.memmap(
+                    config["mmap_file"],
+                    dtype=np.float32,
+                    mode="w+",
+                    shape=(len(load_variables), *fv.shape),
+                )
+        else:
+            data_array = np.empty([len(load_variables), *fv.shape], dtype=np.float32)
+        for k in range(len(load_variables)):
+            fv = np.load(
+                f"{config['inputdir']}/{load_variables[k]}_{config['step_interval_tag']}_2000-2019.npy"
+            )
+            if "mmap_file" in config and config["mmap_file"]:
+                # when using mmap, only one process from each node needs to write into the file
+                if islocalmain():
+                    data_array[k, :] = fv[:]
+            else:
+                data_array[k, :] = fv[:]
+        if "mmap_file" in config and config["mmap_file"]:
+            if islocalmain():
+                data_array.flush()
+            dummy = all_reduce_scalar(0, self.device) # barrier() does not work as expected, using all_reduce as a workaround
+            barrier(self.device)
             data_array = np.memmap(
                 config["mmap_file"],
                 dtype=np.float32,
-                mode="w+",
+                mode="r",
                 shape=(len(load_variables), *fv.shape),
             )
-        else:
-            data_array = np.empty(
-                [len(load_variables), *fv.shape], dtype=np.float32
-            )
-        data_array[0] = fv
         self.dem_mask = None
-        if load_variables[0] == "dem":
-            self.dem_mask = torch.from_numpy(data_array[0, 0] != 0).to(
-                device=self.device
-            )
-        for k in range(1, len(load_variables)):
-            fv = np.load(
-                f"/lcrc/project/generative_hydrology/hongzh/{load_variables[k]}_{config['step_interval_tag']}_2000-2019.npy"
-            )
-            data_array[k] = fv
-            if load_variables[k] == "dem":
-                self.dem_mask = torch.from_numpy(data_array[k, 0] != 0).to(
-                    device=self.device
-                )
+        # set up mask on every process
+        if "dem" in load_variables:
+            self.dem_mask = torch.from_numpy(
+                data_array[load_variables.index("dem"), 0] != 0
+            ).to(device=self.device)
         (
             self.train_dataloader,
             self.val_dataloader,
@@ -172,7 +188,7 @@ class trainer:
             os.makedirs(filepath)
         self.config["checkpoint_path"] = filepath  # add a new entry
         if self.config["wandblogger"]:
-            if self.conn.isdistributed:
+            if self.conn.isdistributed and self.conn.rank % 8 == 0:
                 run = wandb.init(
                     dir=filepath,
                     project="swin-flood",
@@ -208,7 +224,7 @@ class trainer:
             len(self.train_dataloader),
         )
         if self.config["hot_start"]:
-            self.restore_checkpoint(load_best=False, filepath=filepath)
+            self.restore_checkpoint(load_best=True, filepath=filepath)
         for epoch in range(self.current_epoch, self.config["parameters"]["epochs"]):
             if self.conn.isdistributed:
                 self.train_sampler.set_epoch(epoch)

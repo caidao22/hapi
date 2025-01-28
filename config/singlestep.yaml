@@ -4,6 +4,7 @@
   batch_size: 128
   in_variables: ['runoff', 'total_precipitation', 'total_evaporation', 'volumetric_soil_water_layer_1', 'surface_solar_radiation_downwards']
   out_variables: ['runoff', 'total_precipitation', 'total_evaporation', 'volumetric_soil_water_layer_1', 'surface_solar_radiation_downwards']
+  inputdir: ./preprocessed_data
   outdir: ./wandb_multivar_1hr
   hot_start: false
   restart_lr: false

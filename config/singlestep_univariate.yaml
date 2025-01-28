@@ -4,6 +4,7 @@
   batch_size: 128
   in_variables: ['runoff']
   out_variables: ['runoff']
+  inputdir: ./preprocessed_data
   outdir: ./wandb_univar_1hr
   hot_start: false
   restart_lr: false

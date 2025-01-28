@@ -33,7 +33,7 @@ dem_data = np.nan_to_num(pd.read_csv("./dem_data.csv", header=None).to_numpy())
 dem_data = np.tile(
     dem_data[17:273, 39:551], (24 // n * (years * 365 + 1 + (years - 1) // 4), 1, 1)
 )  # leap year has 366 days, 2000 is the first leap year in the selected time interval
-np.save(f"{folder_path}/dem_{n}hr_2000-2019.npy", dem_data.astype(np.float32))
+np.save(f"{folder_path}/dem_{n}hr_2000-{2000+years-1}.npy", dem_data.astype(np.float32))
 
 for k in tqdm(range(len(load_variables))):
     data_list = []
