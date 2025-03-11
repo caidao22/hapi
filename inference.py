@@ -22,19 +22,26 @@ def copy_large(fv, k, mmap_file, shape, iterations=4):
         )
         data_array[k, ind[i] : ind[i + 1]] = fv[ind[i] : ind[i + 1]]
 
+
 class inference:
-    def __init__(self, config, args, reuse_mmap=False):
+    def __init__(self, config, args, reuse_mmap=False, data_percentage_range=(90, 100)):
+        """
+        data_percentage_range: [0,100] corresponds to all the data; [0,50] the first half; [50, 100] the second half
+        """
         self.config = config
         self.args = args
-        self.device = torch.device(
-            "cuda:0" if torch.cuda.is_available() else "cpu"
-        )
+        self.device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
         load_variables = config["in_variables"]
         # load the data array from npy files
         # fv = np.load(
-        #     f"./preprocessed_data/{load_variables[0]}_{config['step_interval_tag']}_2000-2002.npy"
+        #     f"./preprocessed_data/{load_variables[0]}_{config['step_interval_tag']}_2005-2023.npy"
         # )
-        fv = np.load(f"/lcrc/project/generative_hydrology/hongzh/{load_variables[0]}_{config['step_interval_tag']}_2000-2019.npy", mmap_mode='r') # read shape without loading the file
+        fv = np.load(
+            f"/lcrc/project/generative_hydrology/hongzh/{load_variables[0]}_{config['step_interval_tag']}_2005-2023.npy",
+            mmap_mode="r",
+        )  # read shape without loading the file
+        start_idx, end_idx = [fv.shape[1] * i // 100 for i in data_percentage_range]
+        fv = fv[start_idx:end_idx]
         self.grid_size = (fv.shape[-2], fv.shape[-1])
         if "mmap_file" in config and config["mmap_file"]:
             if not reuse_mmap:
@@ -48,19 +55,20 @@ class inference:
                     shape=(len(load_variables), *fv.shape),
                 )
         else:
-            data_array = np.empty(
-                [len(load_variables), *fv.shape], dtype=np.float32
-            )
+            data_array = np.empty([len(load_variables), *fv.shape], dtype=np.float32)
         if "mmap_file" in config and config["mmap_file"] and reuse_mmap:
             pass
         else:
             for k in range(len(load_variables)):
                 # fv = np.load(
-                #     f"./preprocessed_data/{load_variables[k]}_{config['step_interval_tag']}_2000-2002.npy"
+                #     f"./preprocessed_data/{load_variables[k]}_{config['step_interval_tag']}_2005-2023.npy"
                 # )
-                fv = np.load(f"/lcrc/project/generative_hydrology/hongzh/{load_variables[k]}_{config['step_interval_tag']}_2000-2019.npy")
+                fv = np.load(
+                    f"/lcrc/project/generative_hydrology/hongzh/{load_variables[k]}_{config['step_interval_tag']}_2005-2023.npy"
+                )
+                fv = fv[start_idx:end_idx]
                 print("done loading ", k)
-                data_array[k,:] = fv[:]
+                data_array[k, :] = fv[:]
                 # copy_large(fv, k, config["mmap_file"], (len(load_variables), *fv.shape))
         if "mmap_file" in config and config["mmap_file"]:
             data_array = np.memmap(
@@ -71,31 +79,42 @@ class inference:
             )
         self.dem_mask = None
         if "dem" in load_variables:
-            self.dem_mask = torch.from_numpy(data_array[load_variables.index("dem"), 0] != 0).to(
-                device=self.device
-            )
+            self.dem_mask = torch.from_numpy(
+                data_array[load_variables.index("dem"), 0] != 0
+            ).to(device=self.device)
         # add meta data
-        # date = np.load(f"./preprocessed_data/date_{config['step_interval_tag']}_2000-2002.npy")
-        # lat = np.load(f"./preprocessed_data/lat_{config['step_interval_tag']}_2000-2002.npy")
-        # lon = np.load(f"./preprocessed_data/lon_{config['step_interval_tag']}_2000-2002.npy")
-        date = np.load(f"/lcrc/project/generative_hydrology/hongzh/date_{config['step_interval_tag']}_2000-2019.npy")
-        lat = np.load(f"/lcrc/project/generative_hydrology/hongzh/lat_{config['step_interval_tag']}_2000-2019.npy")
-        lon = np.load(f"/lcrc/project/generative_hydrology/hongzh/lon_{config['step_interval_tag']}_2000-2019.npy")
+        # date = np.load(f"./preprocessed_data/date_{config['step_interval_tag']}_2005-2023.npy")
+        # lat = np.load(f"./preprocessed_data/lat_{config['step_interval_tag']}_2005-2023.npy")
+        # lon = np.load(f"./preprocessed_data/lon_{config['step_interval_tag']}_2005-2023.npy")
+        date = np.load(
+            f"/lcrc/project/generative_hydrology/hongzh/date_{config['step_interval_tag']}_2005-2023.npy"
+        )
+        date = date[start_idx:end_idx]
+        self.lat = np.load(
+            f"/lcrc/project/generative_hydrology/hongzh/lat_{config['step_interval_tag']}_2005-2023.npy"
+        )
+        self.lon = np.load(
+            f"/lcrc/project/generative_hydrology/hongzh/lon_{config['step_interval_tag']}_2005-2023.npy"
+        )
         print("finished loading data")
-        self.train_dataloader, self.val_dataloader, _, _ = get_dataloaders(
+        self.test_dataloader, _, _, _ = get_dataloaders(
             # config["batch_size"],
             1,
             data_array,
             in_channels=[*range(len(config["in_variables"]))],
             out_channels=[*range(len(config["out_variables"]))],
-            steps=1,
-            dt=3,  # corresponds to 6hr interval for 2-hourly data
+            split=(1, 0),  # put all data into the train_loader (the first arg returned)
+            steps=config["steps"],
+            dt=config[
+                "inference_dt"
+            ],  # 3 corresponds to 6hr interval for 2-hourly data; 1 corresponds to 24hr interval for daily data
             dates=date,
         )
-        print("finished creating dataset")
-        self.weight = torch.tensor(
-            [1] + [0] * (len(config["in_variables"]) - 1), device=self.device
-        )
+        print("finished creating test dataset")
+        # self.weight = torch.tensor(
+        #     [1] + [0] * (len(config["in_variables"]) - 1), device=self.device
+        # )
+        self.weight = torch.tensor([1] * 4, device=self.device)
         if self.config["loss"] == "l1":
             self.criterion = nn.L1Loss()
         if self.config["loss"] == "wmse":
@@ -119,7 +138,7 @@ class inference:
             window_size=self.config["parameters"]["window_size"],
             patch_norm=False,
             drop_path_rate=0.1,
-            ape=True, # absolute position embedding
+            ape=True,  # absolute position embedding
             depths=tuple(map(int, self.config["parameters"]["depths"].split())),
             num_heads=tuple(len(self.config["in_variables"]) * 2**i for i in range(4)),
         ).to(self.device, dtype=torch.get_default_dtype())
@@ -127,7 +146,14 @@ class inference:
             from torchinfo import summary
 
             summary(
-                model, (1, len(self.config["in_variables"]), self.grid_size[0], self.grid_size[1]), device=self.device
+                model,
+                (
+                    1,
+                    len(self.config["in_variables"]),
+                    self.grid_size[0],
+                    self.grid_size[1],
+                ),
+                device=self.device,
             )
         return model
 
@@ -158,6 +184,10 @@ class inference:
             state["model_state"], "module."
         )
         self.model.load_state_dict(state["model_state"])
+        if "train_means" in state and "train_stds" in state:
+            self.test_dataloader.dataset.set_means_stds(
+                state["train_means"], state["train_stds"]
+            )
 
     def predict(self, steps=1):
         pred_time = 0
@@ -165,7 +195,9 @@ class inference:
         with torch.no_grad():
             for i, (input, target, _) in enumerate(self.val_dataloader):
                 pred_start = timeit.default_timer()
-                input, target = input.to(self.device), target.to(self.device)
+                input, target = input.to(self.device), target[: input.shape[0]].to(
+                    self.device
+                )
                 output = self.model(input)
                 if self.dem_mask is not None:
                     output, target = output * self.dem_mask, target * self.dem_mask

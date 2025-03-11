@@ -56,42 +56,46 @@ def get_dataloaders(
             stds = torch.tensor(all_reduce_list(stds.to(device), device=device))
     stds = torch.sqrt(stds / len(train_dataloader.dataset))
     train_ds.set_means_stds(means, stds)
-    val_ds = ERA5Dataset(
-        data_array[
-            :,
-            int(data_array.shape[1] * split[0]) : int(
-                data_array.shape[1] * (split[0] + split[1])
+    if split[1] > 0:
+        val_ds = ERA5Dataset(
+            data_array[
+                :,
+                int(data_array.shape[1] * split[0]) : int(
+                    data_array.shape[1] * (split[0] + split[1])
+                ),
+            ],
+            torch.get_default_dtype(),
+            in_channels=in_channels,
+            out_channels=out_channels,
+            dt=dt,
+            n_future=steps,
+            normalize=True,
+            data_means=means,
+            data_stds=stds,
+            dates=(
+                dates[
+                    int(dates.shape[0] * split[0]) : int(
+                        dates.shape[0] * (split[0] + split[1])
+                    )
+                ]
+                if dates is not None
+                else None
             ),
-        ],
-        torch.get_default_dtype(),
-        in_channels=in_channels,
-        out_channels=out_channels,
-        dt=dt,
-        n_future=steps,
-        normalize=True,
-        data_means=means,
-        data_stds=stds,
-        dates=(
-            dates[
-                int(dates.shape[0] * split[0]) : int(
-                    dates.shape[0] * (split[0] + split[1])
-                )
-            ]
-            if dates is not None
-            else None
-        ),
-    )
-    if distributed:
-        val_sampler = DistributedSampler(val_ds)  # shuffles by default
+        )
+        if distributed:
+            val_sampler = DistributedSampler(val_ds)  # shuffles by default
+        else:
+            val_sampler = None
+        val_dataloader = DataLoader(
+            val_ds,
+            batch_size=batch_size,
+            shuffle=(val_sampler is None),
+            sampler=val_sampler,
+            pin_memory=torch.cuda.is_available(),
+        )
     else:
         val_sampler = None
-    val_dataloader = DataLoader(
-        val_ds,
-        batch_size=batch_size,
-        shuffle=(val_sampler is None),
-        sampler=val_sampler,
-        pin_memory=torch.cuda.is_available(),
-    )
+        val_dataloader = None
     return train_dataloader, val_dataloader, train_sampler, val_sampler
 
 
@@ -155,5 +159,5 @@ class ERA5Dataset(Dataset):
 
     def set_means_stds(self, means, stds):
         self.normalize = True
-        self.means = means
-        self.stds = stds
+        self.means = means.to("cpu")
+        self.stds = stds.to("cpu")

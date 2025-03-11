@@ -8,6 +8,7 @@ import cartopy.crs as ccrs
 import cartopy
 import os
 import pandas as pd
+import sys
 
 save_extra_info = True
 regional_data = True  # George are: 64:128, 320:384
@@ -23,29 +24,63 @@ load_variables = [
     "total_evaporation",
     "volumetric_soil_water_layer_1",
     "surface_solar_radiation_downwards",
+    "2m_temperature",
 ]
 
-n = 2  # step size in the data
-years = 20  # range of the data
+n = 24  # step size in the data
+years = 19  # range of the data
 
-# process DEM data
+
+# Original index range
+# ERA5
+# long: 39:551 [-121.1, -70] 512P    [-124, -]
+# lat:  17:273 [51.3,  25.8] 256P    [ 53, -]
+# Glofas
+# long [-120, -65]
+# lat [50, 20]
+#
+# US range
+# long [-113, -55] lat [50, 25]
+#
+# New index range
+# Glofas
+# long [-119.975, -68.875] 512P
+# lat [49.975, 24.475] 256P
+# ERA5
+# long [-120, -68.9] 512P -> 50:562
+# lat [50, 24.5] 256P  ->    30:286
+
+
+###################
+#  process DEM data
+###################
+def LeapYearsBefore(year):
+    # including year itself
+    return year // 4 - year // 100 + year // 400
+
+
+nleapyears = LeapYearsBefore(2005 + years - 1) - LeapYearsBefore(2005 - 1)
+
 dem_data = np.nan_to_num(pd.read_csv("./dem_data.csv", header=None).to_numpy())
 dem_data = np.tile(
-    dem_data[17:273, 39:551], (24 // n * (years * 365 + 1 + (years - 1) // 4), 1, 1)
-)  # leap year has 366 days, 2000 is the first leap year in the selected time interval
-np.save(f"{folder_path}/dem_{n}hr_2000-{2000+years-1}.npy", dem_data.astype(np.float32))
+    dem_data[30:286, 50:562], (24 // n * (years * 365 + nleapyears), 1, 1)
+)  # leap year has 366 days, 2008 is the first leap year in the selected time interval
+np.save(f"{folder_path}/dem_{n}hr_2005-{2005+years-1}.npy", dem_data.astype(np.float32))
 
+#########################
+#  process ERA5-Land data
+#########################
 for k in tqdm(range(len(load_variables))):
     data_list = []
     dates_list = []
     for i in tqdm(range(years), leave=False):
         ds1 = xr.load_dataset(
-            f"/lcrc/project/generative_hydrology/flood_model/data/COPERNICUS_DATA/{load_variables[k]}/{load_variables[k]}_{2000+i}.grib",
+            f"/lcrc/project/generative_hydrology/flood_model/data/COPERNICUS_DATA/{load_variables[k]}/{load_variables[k]}_{2005+i}.grib",
             engine="cfgrib",
         )
         # The data files for some variables contain data for the last day of 1999. Some data files do not have the step dimension and instead flatten this dimension with the time dimension. Thus we select data based on a date range.
         for var in ds1.data_vars:
-            ds1_slice = ds1[var].sel(time=slice(f"{2000+i}-01-01", f"{2000+i}-12-31"))
+            ds1_slice = ds1[var].sel(time=slice(f"{2005+i}-01-01", f"{2005+i}-12-31"))
             ds1_slice_data = ds1_slice.data
             if (
                 ds1_slice_data.ndim == 4
@@ -64,13 +99,13 @@ for k in tqdm(range(len(load_variables))):
             data3d = ds1_slice_data.reshape(
                 -1, ds1_slice_data.shape[-2], ds1_slice_data.shape[-1]
             )  # flatten time and (possible) step dimensions
-            if np.nanmin(data3d) < 0:
-                print(f"Clipping negative values for {load_variables[k]} year {2000+i}")
+            if load_variables[k] != "2m_temperature" and np.nanmin(data3d) < 0:
+                print(f"Clipping negative values for {load_variables[k]} year {2005+i}")
                 data3d = data3d.clip(0)
             print(data3d.shape)
             if regional_data:
                 data_list.append(
-                    np.nan_to_num(data3d[:, 17:273, 39:551])
+                    np.nan_to_num(data3d[:, 30:286, 50:562])
                 )  # masked_invalid
             else:
                 data_list.append(np.nan_to_num(data3d))  # masked_invalid
@@ -88,8 +123,8 @@ for k in tqdm(range(len(load_variables))):
     if save_extra_info:
         save_extra_info = False
         if regional_data:
-            lat = ds1_slice.latitude.values[17:273]
-            lon = ds1_slice.longitude.values[39:551]
+            lat = ds1_slice.latitude.values[30:286]
+            lon = ds1_slice.longitude.values[50:562]
         else:
             lat = ds1_slice.latitude.values
             lon = ds1_slice.longitude.values
@@ -97,16 +132,50 @@ for k in tqdm(range(len(load_variables))):
     dshape = data_list[-1].shape
     data_all = np.concatenate(data_list).reshape(-1, dshape[-2], dshape[-1])
     if dates_list:
+        np.save(f"{folder_path}/date_{n}hr_2005-{2005+years-1}.npy", date)
         np.save(
-            f"{folder_path}/date_{n}hr_2000-{2000+years-1}.npy", date
+            f"{folder_path}/lat_{n}hr_2005-{2005+years-1}.npy", lat.astype(np.float32)
         )
         np.save(
-            f"{folder_path}/lat_{n}hr_2000-{2000+years-1}.npy", lat.astype(np.float32)
-        )
-        np.save(
-            f"{folder_path}/lon_{n}hr_2000-{2000+years-1}.npy", lon.astype(np.float32)
+            f"{folder_path}/lon_{n}hr_2005-{2005+years-1}.npy", lon.astype(np.float32)
         )
     np.save(
-        f"{folder_path}/{load_variables[k]}_{n}hr_2000-{2000+years-1}.npy",
+        f"{folder_path}/{load_variables[k]}_{n}hr_2005-{2005+years-1}.npy",
+        data_all.astype(np.float32),
+    )
+
+###########################
+#  process stream flow data
+###########################
+if n != 24:
+    sys.exit()
+
+load_variables = [
+    "river_discharge_in_the_last_24_hours",
+    "runoff_water_equivalent",
+    "snow_depth_water_equivalent",
+    "soil_wetness_index",
+]
+
+for k in tqdm(range(len(load_variables))):
+    data_list = []
+    dates_list = []
+    for i in tqdm(range(years), leave=False):
+        ds1 = xr.load_dataset(
+            f"/lcrc/project/generative_hydrology/flood_model/data/LIS/{load_variables[k]}/{load_variables[k]}_{2005+i}.grib",
+            engine="cfgrib",
+        )
+        for var in ds1.data_vars:
+            ds1_slice = ds1[var].sel(time=slice(f"{2005+i}-01-01", f"{2005+i}-12-31"))
+            data3d = ds1_slice.data
+            print(data3d.shape)
+            if regional_data:
+                data_list.append(np.nan_to_num(data3d[:, :256, :512]))  # masked_invalid
+            else:
+                data_list.append(np.nan_to_num(data3d))  # masked_invalid
+    dshape = data_list[-1].shape
+    data_all = np.concatenate(data_list).reshape(-1, dshape[-2], dshape[-1])
+    np.save(
+        f"{folder_path}/{load_variables[k]}_{n}hr_2005-{2005+years-1}.npy",
         data_all.astype(np.float32),
     )

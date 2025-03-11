@@ -53,9 +53,12 @@ def all_reduce_list(data, device, op=dist.ReduceOp.SUM, average=False):
 
 
 def all_reduce_scalar(s, device, op=dist.ReduceOp.MAX):
-    s_tensor = torch.as_tensor(s, device=device)
-    dist.all_reduce(s_tensor, op=op)
-    return s_tensor.item()
+    try:
+        s_tensor = torch.as_tensor(s, device=device)
+        dist.all_reduce(s_tensor, op=op)
+        return s_tensor.item()
+    except:
+        return s
 
 
 def reduce_scalar(s, device, rank=0, op=dist.ReduceOp.MAX):

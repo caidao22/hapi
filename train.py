@@ -15,7 +15,15 @@ from lr_scheduler import build_scheduler
 from dataloader import get_dataloaders
 
 import torch.distributed as dist
-from distributed import DistributedSetup, ismain, islocalmain, barrier, reduce_scalar, all_reduce_scalar
+from distributed import (
+    DistributedSetup,
+    ismain,
+    islocalmain,
+    barrier,
+    reduce_scalar,
+    all_reduce_scalar,
+)
+
 from torch.nn.modules.utils import consume_prefix_in_state_dict_if_present
 
 from swin_transformer_rope import RoPESwinTransformer
@@ -31,7 +39,7 @@ class trainer:
         load_variables = config["in_variables"]
         # load the data array from npy files
         fv = np.load(
-            f"{config['inputdir']}/{load_variables[0]}_{config['step_interval_tag']}_2000-2019.npy",
+            f"{config['inputdir']}/{load_variables[0]}_{config['step_interval_tag']}_2005-2023.npy",
             mmap_mode="r",
         )  # read shape without loading the file
         self.grid_size = (fv.shape[-2], fv.shape[-1])
@@ -51,7 +59,7 @@ class trainer:
             data_array = np.empty([len(load_variables), *fv.shape], dtype=np.float32)
         for k in range(len(load_variables)):
             fv = np.load(
-                f"{config['inputdir']}/{load_variables[k]}_{config['step_interval_tag']}_2000-2019.npy"
+                f"{config['inputdir']}/{load_variables[k]}_{config['step_interval_tag']}_2005-2023.npy"
             )
             if "mmap_file" in config and config["mmap_file"]:
                 # when using mmap, only one process from each node needs to write into the file
@@ -62,7 +70,9 @@ class trainer:
         if "mmap_file" in config and config["mmap_file"]:
             if islocalmain():
                 data_array.flush()
-            dummy = all_reduce_scalar(0, self.device) # barrier() does not work as expected, using all_reduce as a workaround
+            dummy = all_reduce_scalar(
+                0, self.device
+            )  # barrier() does not work as expected, using all_reduce as a workaround
             barrier(self.device)
             data_array = np.memmap(
                 config["mmap_file"],
@@ -89,16 +99,17 @@ class trainer:
             distributed=self.conn.isdistributed,
             device=self.conn.device,
             steps=1,
-            dt=3,  # corresponds to 6hr interval for 2-hourly data
+            dt=1,  # 3 corresponds to 6hr interval for 2-hourly data; 1 corresponds to 24hr interval for daily data
             split=(0.9, 0.1),
         )
         self.print_rate = max(
             1, len(self.train_dataloader) // 4
         )  # frequency of printing the details
-
+        # Choose variables for loss calculations
         self.weight = torch.tensor(
             [1] + [0] * (len(config["in_variables"]) - 1), device=self.device
         )
+        self.weight = torch.tensor([1] * 4, device=self.device)
         if self.config["loss"] == "l1":
             self.criterion = nn.L1Loss()
         if self.config["loss"] == "wmse":
@@ -224,7 +235,7 @@ class trainer:
             len(self.train_dataloader),
         )
         if self.config["hot_start"]:
-            self.restore_checkpoint(load_best=True, filepath=filepath)
+            self.restore_checkpoint(load_best=False, filepath=filepath)
         for epoch in range(self.current_epoch, self.config["parameters"]["epochs"]):
             if self.conn.isdistributed:
                 self.train_sampler.set_epoch(epoch)
@@ -259,6 +270,8 @@ class trainer:
                     "best_val_metric": val_logs["val_loss"],
                     "model_state": self.model.state_dict(),
                     "optimizer_state": self.optimizer.state_dict(),
+                    "train_means": self.train_dataloader.dataset.means,
+                    "train_stds": self.train_dataloader.dataset.stds,
                 }
                 self.save_checkpoint(
                     state, is_best, filepath=self.config["checkpoint_path"]
@@ -295,6 +308,13 @@ class trainer:
         else:
             self.model.module.load_state_dict(state["model_state"])
         self.optimizer.load_state_dict(state["optimizer_state"])
+        if "train_means" in state and "train_stds" in state:
+            self.train_dataloader.dataset.set_means_stds(
+                state["train_means"], state["train_stds"]
+            )
+            self.val_dataloader.dataset.set_means_stds(
+                state["train_means"], state["train_stds"]
+            )
 
     def train_one_epoch(self, epoch):
         tr_time = 0
