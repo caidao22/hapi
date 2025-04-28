@@ -296,6 +296,7 @@ class SwinTransformerBlock(nn.Module):
         drop_path=0.0,
         act_layer=nn.GELU,
         norm_layer=nn.LayerNorm,
+        extra_norm=False,
         pretrained_window_size=0,
     ):
         super().__init__()
@@ -333,6 +334,9 @@ class SwinTransformerBlock(nn.Module):
             act_layer=act_layer,
             drop=drop,
         )
+
+        self.norm3 = norm_layer(dim)
+        self.extra_norm = extra_norm
 
         if self.shift_size > 0:
             # calculate attention mask for SW-MSA
@@ -414,6 +418,9 @@ class SwinTransformerBlock(nn.Module):
         # FFN
         x = x + self.drop_path(self.norm2(self.mlp(x)))
 
+        # extra norm layer for large models
+        if self.extra_norm:
+            x = self.norm3(x)
         return x
 
     def extra_repr(self) -> str:
@@ -549,6 +556,7 @@ class BasicLayer(nn.Module):
                         drop_path[i] if isinstance(drop_path, list) else drop_path
                     ),
                     norm_layer=norm_layer,
+                    extra_norm=True if (depth>=18 and (i+1)%6==0) else False,
                     pretrained_window_size=pretrained_window_size,
                 )
                 for i in range(depth)
