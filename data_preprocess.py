@@ -29,7 +29,7 @@ load_variables = [
 
 n = 24  # step size in the data
 years = 19  # range of the data
-
+start_year = 2005
 
 # Original index range
 # ERA5
@@ -59,13 +59,13 @@ def LeapYearsBefore(year):
     return year // 4 - year // 100 + year // 400
 
 
-nleapyears = LeapYearsBefore(2005 + years - 1) - LeapYearsBefore(2005 - 1)
+nleapyears = LeapYearsBefore(start_year + years - 1) - LeapYearsBefore(start_year - 1)
 
 dem_data = np.nan_to_num(pd.read_csv("./dem_data.csv", header=None).to_numpy())
 dem_data = np.tile(
     dem_data[30:286, 50:562], (24 // n * (years * 365 + nleapyears), 1, 1)
 )  # leap year has 366 days, 2008 is the first leap year in the selected time interval
-np.save(f"{folder_path}/dem_{n}hr_2005-{2005+years-1}.npy", dem_data.astype(np.float32))
+np.save(f"{folder_path}/dem_{n}hr_{start_year}-{start_year+years-1}.npy", dem_data.astype(np.float32))
 
 #########################
 #  process ERA5-Land data
@@ -75,12 +75,12 @@ for k in tqdm(range(len(load_variables))):
     dates_list = []
     for i in tqdm(range(years), leave=False):
         ds1 = xr.load_dataset(
-            f"/lcrc/project/generative_hydrology/flood_model/data/COPERNICUS_DATA/{load_variables[k]}/{load_variables[k]}_{2005+i}.grib",
+            f"/lcrc/project/generative_hydrology/flood_model/data/COPERNICUS_DATA/{load_variables[k]}/{load_variables[k]}_{start_year+i}.grib",
             engine="cfgrib",
         )
         # The data files for some variables contain data for the last day of 1999. Some data files do not have the step dimension and instead flatten this dimension with the time dimension. Thus we select data based on a date range.
         for var in ds1.data_vars:
-            ds1_slice = ds1[var].sel(time=slice(f"{2005+i}-01-01", f"{2005+i}-12-31"))
+            ds1_slice = ds1[var].sel(time=slice(f"{start_year+i}-01-01", f"{start_year+i}-12-31"))
             ds1_slice_data = ds1_slice.data
             if (
                 ds1_slice_data.ndim == 4
@@ -100,7 +100,7 @@ for k in tqdm(range(len(load_variables))):
                 -1, ds1_slice_data.shape[-2], ds1_slice_data.shape[-1]
             )  # flatten time and (possible) step dimensions
             if load_variables[k] != "2m_temperature" and np.nanmin(data3d) < 0:
-                print(f"Clipping negative values for {load_variables[k]} year {2005+i}")
+                print(f"Clipping negative values for {load_variables[k]} year {start_year+i}")
                 data3d = data3d.clip(0)
             print(data3d.shape)
             if regional_data:
@@ -132,15 +132,15 @@ for k in tqdm(range(len(load_variables))):
     dshape = data_list[-1].shape
     data_all = np.concatenate(data_list).reshape(-1, dshape[-2], dshape[-1])
     if dates_list:
-        np.save(f"{folder_path}/date_{n}hr_2005-{2005+years-1}.npy", date)
+        np.save(f"{folder_path}/date_{n}hr_{start_year}-{start_year+years-1}.npy", date)
         np.save(
-            f"{folder_path}/lat_{n}hr_2005-{2005+years-1}.npy", lat.astype(np.float32)
+            f"{folder_path}/lat_{n}hr_{start_year}-{start_year+years-1}.npy", lat.astype(np.float32)
         )
         np.save(
-            f"{folder_path}/lon_{n}hr_2005-{2005+years-1}.npy", lon.astype(np.float32)
+            f"{folder_path}/lon_{n}hr_{start_year}-{start_year+years-1}.npy", lon.astype(np.float32)
         )
     np.save(
-        f"{folder_path}/{load_variables[k]}_{n}hr_2005-{2005+years-1}.npy",
+        f"{folder_path}/{load_variables[k]}_{n}hr_{start_year}-{start_year+years-1}.npy",
         data_all.astype(np.float32),
     )
 
@@ -162,11 +162,11 @@ for k in tqdm(range(len(load_variables))):
     dates_list = []
     for i in tqdm(range(years), leave=False):
         ds1 = xr.load_dataset(
-            f"/lcrc/project/generative_hydrology/flood_model/data/LIS/{load_variables[k]}/{load_variables[k]}_{2005+i}.grib",
+            f"/lcrc/project/generative_hydrology/flood_model/data/LIS/{load_variables[k]}/{load_variables[k]}_{start_year+i}.grib",
             engine="cfgrib",
         )
         for var in ds1.data_vars:
-            ds1_slice = ds1[var].sel(time=slice(f"{2005+i}-01-01", f"{2005+i}-12-31"))
+            ds1_slice = ds1[var].sel(time=slice(f"{start_year+i}-01-01", f"{start_year+i}-12-31"))
             data3d = ds1_slice.data
             print(data3d.shape)
             if regional_data:
@@ -176,6 +176,6 @@ for k in tqdm(range(len(load_variables))):
     dshape = data_list[-1].shape
     data_all = np.concatenate(data_list).reshape(-1, dshape[-2], dshape[-1])
     np.save(
-        f"{folder_path}/{load_variables[k]}_{n}hr_2005-{2005+years-1}.npy",
+        f"{folder_path}/{load_variables[k]}_{n}hr_{start_year}-{start_year+years-1}.npy",
         data_all.astype(np.float32),
     )
