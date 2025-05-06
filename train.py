@@ -119,14 +119,21 @@ class trainer:
 
     def get_model(self):
         print_model = True
+        if "embed_dim" in self.config["parameters"]:
+            embed_dim = self.config["parameters"]["embed_dim"]
+        else:
+            embed_dim = len(self.config["in_variables"])* self.config["parameters"]["patch_size"] ** 2
+        if "use_checkpoint" in self.config["parameters"]:
+            use_checkpoint = self.config["parameters"]["use_checkpoint"]
+        else:
+            use_checkpoint = False
         if self.config["parameters"]["model"] == "swinv2":
             model = SwinTransformerV2(
                 img_size=self.grid_size,
                 in_chans=len(self.config["in_variables"]),
                 out_chans=len(self.config["out_variables"]),
                 patch_size=self.config["parameters"]["patch_size"],
-                embed_dim=len(self.config["in_variables"])
-                * self.config["parameters"]["patch_size"] ** 2,
+                embed_dim=embed_dim,
                 window_size=self.config["parameters"]["window_size"],
                 patch_norm=False,
                 drop_path_rate=0.1,
@@ -135,6 +142,7 @@ class trainer:
                 num_heads=tuple(
                     len(self.config["in_variables"]) * 2**i for i in range(4)
                 ),
+                use_checkpoint=use_checkpoint,
             ).to(self.device, dtype=torch.get_default_dtype())
         elif self.config["parameters"]["model"] == "swinrope":
             model = RoPESwinTransformer(
@@ -142,8 +150,7 @@ class trainer:
                 in_chans=len(self.config["in_variables"]),
                 out_chans=len(self.config["out_variables"]),
                 patch_size=self.config["parameters"]["patch_size"],
-                embed_dim=len(self.config["in_variables"])
-                * self.config["parameters"]["patch_size"] ** 2,
+                embed_dim=embed_dim,
                 window_size=self.config["parameters"]["window_size"],
                 patch_norm=False,
                 drop_path_rate=0.1,
@@ -228,6 +235,8 @@ class trainer:
             amsgrad=False,
             betas=(0.9, 0.999),
             eps=1e-14,
+            weight_decay=self.config["parameters"]["weight_decay"],
+            fused=True,
         )
         self.lr_scheduler = build_scheduler(
             self.config,
