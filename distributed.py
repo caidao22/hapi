@@ -39,7 +39,7 @@ class DistributedSetup:
         self.isdistributed = self.world_size > 1
 
     def __del__(self):
-        if self.isdistributed:
+        if dist.is_initialized():
             dist.destroy_process_group()
 
 
