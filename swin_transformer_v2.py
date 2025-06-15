@@ -335,8 +335,9 @@ class SwinTransformerBlock(nn.Module):
             drop=drop,
         )
 
-        self.norm3 = norm_layer(dim)
         self.extra_norm = extra_norm
+        if self.extra_norm:
+            self.norm3 = norm_layer(dim)
 
         if self.shift_size > 0:
             # calculate attention mask for SW-MSA

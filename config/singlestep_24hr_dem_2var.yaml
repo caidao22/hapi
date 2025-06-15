@@ -1,0 +1,34 @@
+  group: flood_multivar_24hr_dt1_lcrc_june16_2var
+  steps: 1
+  step_interval_tag: 24hr
+  batch_size: 128
+  in_variables: ['river_discharge_in_the_last_24_hours', 'runoff_water_equivalent', 'snow_depth_water_equivalent', 'soil_wetness_index', 'runoff', 'total_precipitation', 'total_evaporation', 'volumetric_soil_water_layer_1', 'surface_solar_radiation_downwards', '2m_temperature', 'dem']
+  out_variables: ['river_discharge_in_the_last_24_hours', 'runoff_water_equivalent', 'snow_depth_water_equivalent', 'soil_wetness_index', 'runoff', 'total_precipitation', 'total_evaporation', 'volumetric_soil_water_layer_1', 'surface_solar_radiation_downwards', '2m_temperature', 'dem']
+  loss_weights: [1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+  inputdir: /lcrc/project/generative_hydrology/hongzh
+  # inputdir: ./preprocessed_data
+  outdir: ./wandb_multivar_24hr_dt1_lcrc_june16_2var
+  hot_start: false
+  restart_lr: false
+  wandblogger: false
+  no_validation: false
+  mmap_file: /scratch/data_array.memmap
+  loss: wmae # l1 or wmse or wmae
+  parameters:
+    model: swinv2 # swinv2 or swinrope. swinv2 uses ape. swinrope uses rope 
+    patch_size: 4
+    window_size: 4
+    depths: '2 2 12'
+    epochs: 18000
+    warmup_epochs: 5
+    weight_decay: 1e-8 # unused
+    base_lr: 2e-04
+    warmup_lr: 8e-08
+    min_lr: 8e-07
+    lr_scheduler_name: cosine
+    lr_scheduler_epochs_per_cycle: 25
+    lr_scheduler_decay_epochs: 25 # only for step lr
+    lr_scheduler_decay_rate: 0.1 # only for step lr
+    lr_scheduler_multisteps: []
+    lr_scheduler_warmup_prefix: true
+    use_checkpoint: true

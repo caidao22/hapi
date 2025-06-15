@@ -106,10 +106,12 @@ class trainer:
             1, len(self.train_dataloader) // 4
         )  # frequency of printing the details
         # Choose variables for loss calculations
-        self.weight = torch.tensor(
-            [1] + [0] * (len(config["in_variables"]) - 1), device=self.device
+        if "loss_weights" in config:
+            self.weight = torch.tensor(config["loss_weights"], device=self.device)
+        else:
+            self.weight = torch.tensor(
+            [1] + [0] * (len(config["out_variables"]) - 1), device=self.device
         )
-        self.weight = torch.tensor([1] * 4, device=self.device)
         if self.config["loss"] == "l1":
             self.criterion = nn.L1Loss()
         if self.config["loss"] == "wmse":

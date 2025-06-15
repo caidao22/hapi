@@ -103,7 +103,7 @@ class inference:
             data_array,
             in_channels=[*range(len(config["in_variables"]))],
             out_channels=[*range(len(config["out_variables"]))],
-            split=(1, 0),  # put all data into the train_loader (the first arg returned)
+            split=(1, 0), # put all data into the train_loader (the first arg returned)
             steps=config["steps"],
             dt=config[
                 "inference_dt"
@@ -111,10 +111,12 @@ class inference:
             dates=date,
         )
         print("finished creating test dataset")
-        # self.weight = torch.tensor(
-        #     [1] + [0] * (len(config["in_variables"]) - 1), device=self.device
-        # )
-        self.weight = torch.tensor([1] * 4, device=self.device)
+        if "loss_weights" in config:
+            self.weight = torch.tensor(config["loss_weights"], device=self.device)
+        else:
+            self.weight = torch.tensor(
+            [1] + [0] * (len(config["out_variables"]) - 1), device=self.device
+        )
         if self.config["loss"] == "l1":
             self.criterion = nn.L1Loss()
         if self.config["loss"] == "wmse":
@@ -128,19 +130,27 @@ class inference:
 
     def get_model(self):
         print_model = True
+        if "embed_dim" in self.config["parameters"]:
+            embed_dim = self.config["parameters"]["embed_dim"]
+        else:
+            embed_dim = len(self.config["in_variables"])* self.config["parameters"]["patch_size"] ** 2
+        if "use_checkpoint" in self.config["parameters"]:
+            use_checkpoint = self.config["parameters"]["use_checkpoint"]
+        else:
+            use_checkpoint = False
         model = SwinTransformerV2(
             img_size=self.grid_size,
             in_chans=len(self.config["in_variables"]),
             out_chans=len(self.config["out_variables"]),
             patch_size=self.config["parameters"]["patch_size"],
-            embed_dim=len(self.config["in_variables"])
-            * self.config["parameters"]["patch_size"] ** 2,
+            embed_dim=embed_dim,
             window_size=self.config["parameters"]["window_size"],
             patch_norm=False,
             drop_path_rate=0.1,
             ape=True,  # absolute position embedding
             depths=tuple(map(int, self.config["parameters"]["depths"].split())),
             num_heads=tuple(len(self.config["in_variables"]) * 2**i for i in range(4)),
+            use_checkpoint=use_checkpoint,
         ).to(self.device, dtype=torch.get_default_dtype())
         if print_model:
             from torchinfo import summary
@@ -183,7 +193,7 @@ class inference:
         nn.modules.utils.consume_prefix_in_state_dict_if_present(
             state["model_state"], "module."
         )
-        self.model.load_state_dict(state["model_state"])
+        self.model.load_state_dict(state["model_state"], strict=False)
         if "train_means" in state and "train_stds" in state:
             self.test_dataloader.dataset.set_means_stds(
                 state["train_means"], state["train_stds"]
