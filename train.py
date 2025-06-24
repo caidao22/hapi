@@ -12,7 +12,8 @@ import os
 import wandb
 
 from lr_scheduler import build_scheduler
-from dataloader import get_dataloaders
+from dataloader_morehistory import get_dataloaders
+# from dataloader import get_dataloaders
 
 import torch.distributed as dist
 from distributed import (
@@ -27,7 +28,7 @@ from distributed import (
 from torch.nn.modules.utils import consume_prefix_in_state_dict_if_present
 
 from swin_transformer_rope import RoPESwinTransformer
-from swin_transformer_v2 import SwinTransformerV2
+from swin_transformer_v2_morehistory import SwinTransformerV2
 
 
 class trainer:
@@ -86,6 +87,11 @@ class trainer:
             self.dem_mask = torch.from_numpy(
                 data_array[load_variables.index("dem"), 0] != 0
             ).to(device=self.device)
+        # set up normalization method for each variable
+        if "custom_norm" in config and config["custom_norm"]:
+            custom_norm = config["custom_norm"]
+        else:
+            custom_norm = []
         (
             self.train_dataloader,
             self.val_dataloader,
@@ -96,6 +102,7 @@ class trainer:
             data_array,
             in_channels=[*range(len(config["in_variables"]))],
             out_channels=[*range(len(config["out_variables"]))],
+            custom_norm=custom_norm,
             distributed=self.conn.isdistributed,
             device=self.conn.device,
             steps=1,
@@ -112,6 +119,8 @@ class trainer:
             self.weight = torch.tensor(
             [1] + [0] * (len(config["out_variables"]) - 1), device=self.device
         )
+        if self.config["loss"] == "l1_per_var":
+            self.criterion = nn.L1Loss(reduction="none")
         if self.config["loss"] == "l1":
             self.criterion = nn.L1Loss()
         if self.config["loss"] == "wmse":
@@ -184,6 +193,7 @@ class trainer:
                 model,
                 (
                     self.config["batch_size"],
+                    2,
                     len(self.config["in_variables"]),
                     self.grid_size[0],
                     self.grid_size[1],
@@ -339,13 +349,20 @@ class trainer:
                 output, target = output * self.dem_mask, target * self.dem_mask
             loss = self.criterion(output, target)
             if self.dem_mask is not None:
-                # correct the loss, ignoring maksed elements
+                # correct the loss, ignoring masked elements
                 loss = (
                     loss
                     * self.grid_size[0]
                     * self.grid_size[1]
                     / torch.sum(self.dem_mask)
                 )
+            if loss.dim() != 0:
+                loss = torch.mean(loss, dim=(0, 1, 3, 4))  # loss per variable
+                if ismain() and (i == 0 or (i + 1) % self.print_rate == 0):
+                    print(
+                        "        [%d, %5d] | train loss per variable:" % (epoch + 1, i + 1)+ "".join((" %1.2e " % x) for x in loss.detach().cpu().numpy())
+                    )
+                loss = torch.mean(loss)
             loss.backward()
             self.optimizer.step()
             tr_loss.append(loss.item())
@@ -385,12 +402,7 @@ class trainer:
                 output = self.model(input)
                 if self.dem_mask is not None:
                     output, target = output * self.dem_mask, target * self.dem_mask
-                if isinstance(self.criterion, nn.L1Loss):
-                    l1loss = nn.L1Loss(reduction="none")
-                    loss = l1loss(output, target)
-                    loss = torch.mean(loss, dim=(0, 2, 3))  # channel-wise losses
-                else:
-                    loss = self.criterion(output, target)
+                loss = self.criterion(output, target)
                 weighted_mse = self.weighted_mse(output, target)
                 if self.dem_mask is not None:
                     # correct the loss and the weighted mse, ignoring maksed elements
@@ -417,6 +429,7 @@ class trainer:
                             % (epoch + 1, i + 1, loss.item())
                         )
                     else:
+                        loss = torch.mean(loss, dim=(0, 1, 3, 4))  # loss per variable
                         print(
                             "        [%d, %5d] |   val loss:" % (epoch + 1, i + 1)
                             + "".join((" %1.2e " % x) for x in loss.cpu().numpy())

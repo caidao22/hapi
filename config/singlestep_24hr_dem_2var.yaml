@@ -1,10 +1,11 @@
   group: flood_multivar_24hr_dt1_lcrc_june16_2var
   steps: 1
   step_interval_tag: 24hr
-  batch_size: 128
+  batch_size: 32
   in_variables: ['river_discharge_in_the_last_24_hours', 'runoff_water_equivalent', 'snow_depth_water_equivalent', 'soil_wetness_index', 'runoff', 'total_precipitation', 'total_evaporation', 'volumetric_soil_water_layer_1', 'surface_solar_radiation_downwards', '2m_temperature', 'dem']
   out_variables: ['river_discharge_in_the_last_24_hours', 'runoff_water_equivalent', 'snow_depth_water_equivalent', 'soil_wetness_index', 'runoff', 'total_precipitation', 'total_evaporation', 'volumetric_soil_water_layer_1', 'surface_solar_radiation_downwards', '2m_temperature', 'dem']
-  loss_weights: [1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+  loss_weights: [1, 1, 1, 1, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0]
+  custom_norm: ['logp1', 'std', 'std', 'std', 'std', 'std', 'std', 'std', 'std', 'std', 'std']
   inputdir: /lcrc/project/generative_hydrology/hongzh
   # inputdir: ./preprocessed_data
   outdir: ./wandb_multivar_24hr_dt1_lcrc_june16_2var
@@ -12,8 +13,8 @@
   restart_lr: false
   wandblogger: false
   no_validation: false
-  mmap_file: /scratch/data_array.memmap
-  loss: wmae # l1 or wmse or wmae
+  # mmap_file: /scratch/data_array.memmap
+  loss: wmae # l1 or wmse or wmae or l1_per_var
   parameters:
     model: swinv2 # swinv2 or swinrope. swinv2 uses ape. swinrope uses rope 
     patch_size: 4
