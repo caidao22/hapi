@@ -12,8 +12,7 @@ import os
 import wandb
 
 from lr_scheduler import build_scheduler
-from dataloader_morehistory import get_dataloaders
-# from dataloader import get_dataloaders
+from dataloader import get_dataloaders
 
 import torch.distributed as dist
 from distributed import (
@@ -28,7 +27,7 @@ from distributed import (
 from torch.nn.modules.utils import consume_prefix_in_state_dict_if_present
 
 from swin_transformer_rope import RoPESwinTransformer
-from swin_transformer_v2_morehistory import SwinTransformerV2
+from swin_transformer_v2 import SwinTransformerV2
 
 
 class trainer:
@@ -40,7 +39,7 @@ class trainer:
         load_variables = config["in_variables"]
         # load the data array from npy files
         fv = np.load(
-            f"{config['inputdir']}/{load_variables[0]}_{config['step_interval_tag']}_2005-2023.npy",
+            f"{config['inputdir']}/{load_variables[0]}_{config['step_interval_tag']}_{config['years']}.npy",
             mmap_mode="r",
         )  # read shape without loading the file
         self.grid_size = (fv.shape[-2], fv.shape[-1])
@@ -60,7 +59,7 @@ class trainer:
             data_array = np.empty([len(load_variables), *fv.shape], dtype=np.float32)
         for k in range(len(load_variables)):
             fv = np.load(
-                f"{config['inputdir']}/{load_variables[k]}_{config['step_interval_tag']}_2005-2023.npy"
+                f"{config['inputdir']}/{load_variables[k]}_{config['step_interval_tag']}_{config['years']}.npy"
             )
             if "mmap_file" in config and config["mmap_file"]:
                 # when using mmap, only one process from each node needs to write into the file
@@ -92,6 +91,10 @@ class trainer:
             custom_norm = config["custom_norm"]
         else:
             custom_norm = []
+        if "history_size" in config:
+            self.history_size = config["history_size"]
+        else:
+            self.history_size = 2
         (
             self.train_dataloader,
             self.val_dataloader,
@@ -108,6 +111,7 @@ class trainer:
             steps=1,
             dt=1,  # 3 corresponds to 6hr interval for 2-hourly data; 1 corresponds to 24hr interval for daily data
             split=(0.9, 0.1),
+            history_size=self.history_size,
         )
         self.print_rate = max(
             1, len(self.train_dataloader) // 4
@@ -143,6 +147,7 @@ class trainer:
                 img_size=self.grid_size,
                 in_chans=len(self.config["in_variables"]),
                 out_chans=len(self.config["out_variables"]),
+                history_size=self.history_size,
                 patch_size=self.config["parameters"]["patch_size"],
                 embed_dim=embed_dim,
                 window_size=self.config["parameters"]["window_size"],
@@ -155,7 +160,7 @@ class trainer:
                 ),
                 use_checkpoint=use_checkpoint,
             ).to(self.device, dtype=torch.get_default_dtype())
-        elif self.config["parameters"]["model"] == "swinrope":
+        elif self.config["parameters"]["model"] == "swinrope": #TODO: add history_size
             model = RoPESwinTransformer(
                 img_size=self.grid_size,
                 in_chans=len(self.config["in_variables"]),
@@ -193,7 +198,7 @@ class trainer:
                 model,
                 (
                     self.config["batch_size"],
-                    2,
+                    self.history_size,
                     len(self.config["in_variables"]),
                     self.grid_size[0],
                     self.grid_size[1],
@@ -291,8 +296,8 @@ class trainer:
                     "best_val_metric": val_logs["val_loss"],
                     "model_state": self.model.state_dict(),
                     "optimizer_state": self.optimizer.state_dict(),
-                    "train_means": self.train_dataloader.dataset.means,
-                    "train_stds": self.train_dataloader.dataset.stds,
+                    "train_centers": self.train_dataloader.dataset.centers,
+                    "train_scales": self.train_dataloader.dataset.scales,
                 }
                 self.save_checkpoint(
                     state, is_best, filepath=self.config["checkpoint_path"]
@@ -329,12 +334,12 @@ class trainer:
         else:
             self.model.module.load_state_dict(state["model_state"])
         self.optimizer.load_state_dict(state["optimizer_state"])
-        if "train_means" in state and "train_stds" in state:
-            self.train_dataloader.dataset.set_means_stds(
-                state["train_means"], state["train_stds"]
+        if "train_centers" in state and "train_scales" in state:
+            self.train_dataloader.dataset.set_centers_scales(
+                state["train_centers"], state["train_scales"]
             )
-            self.val_dataloader.dataset.set_means_stds(
-                state["train_means"], state["train_stds"]
+            self.val_dataloader.dataset.set_centers_scales(
+                state["train_centers"], state["train_scales"]
             )
 
     def train_one_epoch(self, epoch):
@@ -362,7 +367,7 @@ class trainer:
                     print(
                         "        [%d, %5d] | train loss per variable:" % (epoch + 1, i + 1)+ "".join((" %1.2e " % x) for x in loss.detach().cpu().numpy())
                     )
-                loss = torch.mean(loss)
+                loss = torch.mean(loss[:-1]) # exclude DEM
             loss.backward()
             self.optimizer.step()
             tr_loss.append(loss.item())

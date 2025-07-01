@@ -1,20 +1,22 @@
-  group: flood_multivar_24hr_dt1_lcrc_june16_2var
+  group: wandb_multivar_24hr_dt1_polaris_july01_wopt
   steps: 1
   step_interval_tag: 24hr
   batch_size: 32
   in_variables: ['river_discharge_in_the_last_24_hours', 'runoff_water_equivalent', 'snow_depth_water_equivalent', 'soil_wetness_index', 'runoff', 'total_precipitation', 'total_evaporation', 'volumetric_soil_water_layer_1', 'surface_solar_radiation_downwards', '2m_temperature', 'dem']
   out_variables: ['river_discharge_in_the_last_24_hours', 'runoff_water_equivalent', 'snow_depth_water_equivalent', 'soil_wetness_index', 'runoff', 'total_precipitation', 'total_evaporation', 'volumetric_soil_water_layer_1', 'surface_solar_radiation_downwards', '2m_temperature', 'dem']
-  loss_weights: [1, 1, 1, 1, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0]
-  custom_norm: ['logp1', 'std', 'std', 'std', 'std', 'std', 'std', 'std', 'std', 'std', 'std']
-  inputdir: /lcrc/project/generative_hydrology/hongzh
-  # inputdir: ./preprocessed_data
-  outdir: ./wandb_multivar_24hr_dt1_lcrc_june16_2var
+  inputdir: /eagle/projects/generative_hydrology/flood_model/hongzh
+  years: '2005-2023'
+  outdir: ./wandb_multivar_24hr_dt1_polaris_july01_wopt
   hot_start: false
-  restart_lr: false
   wandblogger: false
   no_validation: false
-  # mmap_file: /scratch/data_array.memmap
   loss: wmae # l1 or wmse or wmae or l1_per_var
+  #### Optional ####
+  # mmap_file: /scratch/data_array.memmap
+  loss_weights: [1, 1, 1, 1, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0]
+  custom_norm: ['log1p', 'std', 'minmax', 'na', 'std', 'std', 'na', 'std', 'std', 'std', 'std']
+  history_size: 2
+  #### Model parameters ####
   parameters:
     model: swinv2 # swinv2 or swinrope. swinv2 uses ape. swinrope uses rope 
     patch_size: 4

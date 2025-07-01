@@ -6,9 +6,10 @@ import argparse
 from ruamel.yaml import YAML
 import os
 
+# from dataloader import get_dataloaders
+# from swin_transformer_v2 import SwinTransformerV2
 from dataloader import get_dataloaders
 from swin_transformer_v2 import SwinTransformerV2
-
 
 def copy_large(fv, k, mmap_file, shape, iterations=4):
     """Take multiple iterations to copy from a large array to a memmapped array to save memory consumption."""
@@ -33,11 +34,8 @@ class inference:
         self.device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
         load_variables = config["in_variables"]
         # load the data array from npy files
-        # fv = np.load(
-        #     f"./preprocessed_data/{load_variables[0]}_{config['step_interval_tag']}_2005-2023.npy"
-        # )
         fv = np.load(
-            f"/lcrc/project/generative_hydrology/hongzh/{load_variables[0]}_{config['step_interval_tag']}_2005-2023.npy",
+            f"{config['inputdir']}/{load_variables[0]}_{config['step_interval_tag']}_{config['years']}.npy",
             mmap_mode="r",
         )  # read shape without loading the file
         start_idx, end_idx = [fv.shape[1] * i // 100 for i in data_percentage_range]
@@ -60,11 +58,8 @@ class inference:
             pass
         else:
             for k in range(len(load_variables)):
-                # fv = np.load(
-                #     f"./preprocessed_data/{load_variables[k]}_{config['step_interval_tag']}_2005-2023.npy"
-                # )
                 fv = np.load(
-                    f"/lcrc/project/generative_hydrology/hongzh/{load_variables[k]}_{config['step_interval_tag']}_2005-2023.npy"
+                    f"{config['inputdir']}/{load_variables[k]}_{config['step_interval_tag']}_{config['years']}.npy"
                 )
                 fv = fv[start_idx:end_idx]
                 print("done loading ", k)
@@ -83,27 +78,37 @@ class inference:
                 data_array[load_variables.index("dem"), 0] != 0
             ).to(device=self.device)
         # add meta data
-        # date = np.load(f"./preprocessed_data/date_{config['step_interval_tag']}_2005-2023.npy")
-        # lat = np.load(f"./preprocessed_data/lat_{config['step_interval_tag']}_2005-2023.npy")
-        # lon = np.load(f"./preprocessed_data/lon_{config['step_interval_tag']}_2005-2023.npy")
         date = np.load(
-            f"/lcrc/project/generative_hydrology/hongzh/date_{config['step_interval_tag']}_2005-2023.npy"
+            f"{config['inputdir']}/date_{config['step_interval_tag']}_{config['years']}.npy"
         )
         date = date[start_idx:end_idx]
         self.lat = np.load(
-            f"/lcrc/project/generative_hydrology/hongzh/lat_{config['step_interval_tag']}_2005-2023.npy"
+            f"{config['inputdir']}/lat_{config['step_interval_tag']}_{config['years']}.npy"
         )
         self.lon = np.load(
-            f"/lcrc/project/generative_hydrology/hongzh/lon_{config['step_interval_tag']}_2005-2023.npy"
+            f"{config['inputdir']}/lon_{config['step_interval_tag']}_{config['years']}.npy"
         )
         print("finished loading data")
+        # set up normalization method for each variable
+        if "custom_norm" in config and config["custom_norm"]:
+            custom_norm = config["custom_norm"]
+        else:
+            custom_norm = []
+        if "history_size" in config:
+            self.history_size = config["history_size"]
+        else:
+            self.history_size = 2
         self.test_dataloader, _, _, _ = get_dataloaders(
             # config["batch_size"],
             1,
             data_array,
             in_channels=[*range(len(config["in_variables"]))],
             out_channels=[*range(len(config["out_variables"]))],
-            split=(1, 0), # put all data into the train_loader (the first arg returned)
+            custom_norm=custom_norm,
+            device=self.device,
+            # split=(1, 0), # put all data into the train_loader (the first arg returned)
+            split=(0.9, 0.1), # same as training
+            history_size=self.history_size,
             steps=config["steps"],
             dt=config[
                 "inference_dt"
@@ -117,6 +122,8 @@ class inference:
             self.weight = torch.tensor(
             [1] + [0] * (len(config["out_variables"]) - 1), device=self.device
         )
+        if self.config["loss"] == "l1_per_var":
+            self.criterion = nn.L1Loss(reduction="none")
         if self.config["loss"] == "l1":
             self.criterion = nn.L1Loss()
         if self.config["loss"] == "wmse":
@@ -142,6 +149,7 @@ class inference:
             img_size=self.grid_size,
             in_chans=len(self.config["in_variables"]),
             out_chans=len(self.config["out_variables"]),
+            history_size=self.history_size,
             patch_size=self.config["parameters"]["patch_size"],
             embed_dim=embed_dim,
             window_size=self.config["parameters"]["window_size"],
@@ -159,6 +167,7 @@ class inference:
                 model,
                 (
                     1,
+                    self.history_size,
                     len(self.config["in_variables"]),
                     self.grid_size[0],
                     self.grid_size[1],
@@ -194,9 +203,9 @@ class inference:
             state["model_state"], "module."
         )
         self.model.load_state_dict(state["model_state"], strict=False)
-        if "train_means" in state and "train_stds" in state:
-            self.test_dataloader.dataset.set_means_stds(
-                state["train_means"], state["train_stds"]
+        if "train_centers" in state and "train_scales" in state:
+            self.test_dataloader.dataset.set_centers_scales(
+                state["train_centers"], state["train_scales"]
             )
 
     def predict(self, steps=1):
@@ -205,7 +214,7 @@ class inference:
         with torch.no_grad():
             for i, (input, target, _) in enumerate(self.val_dataloader):
                 pred_start = timeit.default_timer()
-                input, target = input.to(self.device), target[: input.shape[0]].to(
+                input, target = input.to(self.device), target[: target.shape[0]//self.config["steps"]].to(
                     self.device
                 )
                 output = self.model(input)
@@ -224,13 +233,20 @@ class inference:
                 pred_end = timeit.default_timer()
                 pred_time += pred_end - pred_start
                 if i == 0 or (i + 1) % self.print_rate == 0:
-                    print(
-                        "        Iter %5d | pred loss: %1.2e"
-                        % (
-                            i + 1,
-                            loss.item(),
+                    if loss.dim() == 0:  # scalar
+                        print(
+                            "        Iter %5d | pred loss: %1.2e"
+                            % (
+                                i + 1,
+                                loss.item(),
+                            )
                         )
-                    )
+                    else:
+                        loss = torch.mean(loss, dim=(0, 1, 3, 4))  # loss per variable
+                        print(
+                            "        Iter %5d | pred loss:" % (i + 1)
+                            + "".join((" %1.2e" % x) for x in loss.cpu().numpy())
+                        )
         print(
             "    Total time: %8.3fs | avg loss: %1.2e"
             % (

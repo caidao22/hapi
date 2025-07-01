@@ -1,5 +1,6 @@
 # --------------------------------------------------------
-# Swin Transformer V2
+# Swin Transformer V2 (modified)
+# This file incorporates work covered by the following copyright
 # Copyright (c) 2022 Microsoft
 # Licensed under The MIT License [see LICENSE for details]
 # Written by Ze Liu
@@ -614,7 +615,7 @@ class PatchEmbed(nn.Module):
     """
 
     def __init__(
-        self, img_size=224, patch_size=4, in_chans=3, embed_dim=96, norm_layer=None
+        self, img_size=224, patch_size=4, in_chans=3, embed_dim=96, history_size=2, norm_layer=None
     ):
         super().__init__()
         img_size = to_2tuple(img_size)
@@ -630,26 +631,25 @@ class PatchEmbed(nn.Module):
 
         self.in_chans = in_chans
         self.embed_dim = embed_dim
-
-        self.proj = nn.Conv2d(
-            in_chans, embed_dim, kernel_size=patch_size, stride=patch_size
-        )
+        self.history_size = history_size
+        self.proj = nn.Conv3d(
+            in_chans, embed_dim, kernel_size=(history_size,) + patch_size, stride=(history_size,) + patch_size
+        ) # use conv3d instead of conv2d to compress the time dimension
         if norm_layer is not None:
             self.norm = norm_layer(embed_dim)
         else:
             self.norm = None
 
     def forward(self, x):
-        B, C, H, W = x.shape
+        B, T, C, H, W = x.shape
         # FIXME look at relaxing size constraints
         assert (
             H == self.img_size[0] and W == self.img_size[1]
         ), f"Input image size ({H}*{W}) doesn't match model ({self.img_size[0]}*{self.img_size[1]})."
-        # x = self.proj(x).flatten(2).transpose(1, 2)  # B Ph*Pw C
-        # if self.norm is not None:
-        #     x = self.norm(x)
-        x = self.proj(x)
-        x = x.permute(0, 2, 3, 1)
+        x = x.permute(0, 2, 1, 3, 4) # B T C H W -> B C T H W
+        x = self.proj(x) # B C T H W -> B C' 1 H/P W/P
+        x = x.permute(0, 3, 4, 1, 2)
+        x = x.squeeze(-1)
         if self.norm is not None:
             x = self.norm(x)
         return x
@@ -700,6 +700,7 @@ class SwinTransformerV2(nn.Module):
         patch_size=4,
         in_chans=3,
         out_chans=3,
+        history_size=2,
         embed_dim=96,
         depths=[2, 2, 6, 2],
         num_heads=[3, 6, 12, 24],
@@ -734,6 +735,7 @@ class SwinTransformerV2(nn.Module):
             patch_size=patch_size,
             in_chans=in_chans,
             embed_dim=embed_dim,
+            history_size = history_size,
             norm_layer=norm_layer if self.patch_norm else None,
         )
         # num_patches = self.patch_embed.num_patches
@@ -843,7 +845,7 @@ class SwinTransformerV2(nn.Module):
             )
         )
         x = torch.einsum("nhwpqc->nchpwq", x)
-        x = x.reshape(shape=(B, self.out_chans, self.img_size[0], self.img_size[1]))
+        x = x.reshape(shape=(B, 1, self.out_chans, self.img_size[0], self.img_size[1]))
         return x
 
     def forward(self, x):

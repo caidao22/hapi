@@ -5,9 +5,9 @@
   in_variables: ['runoff']
   out_variables: ['runoff']
   inputdir: ./preprocessed_data
+  years: '2005-2023'
   outdir: ./wandb_univar_1hr
   hot_start: false
-  restart_lr: false
   wandblogger: true
   no_validation: false
   loss: l1 # l1 or wmse or wmae
