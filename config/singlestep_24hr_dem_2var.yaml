@@ -25,9 +25,9 @@
     epochs: 18000
     warmup_epochs: 5
     weight_decay: 1e-8 # unused
-    base_lr: 2e-04
-    warmup_lr: 8e-08
-    min_lr: 8e-07
+    base_lr: 5e-05
+    warmup_lr: 2e-08
+    min_lr: 2e-07
     lr_scheduler_name: cosine
     lr_scheduler_epochs_per_cycle: 25
     lr_scheduler_decay_epochs: 25 # only for step lr

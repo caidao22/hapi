@@ -240,6 +240,10 @@ class trainer:
             self.config["parameters"].update(
                 run.config
             )  # wandb sweep config may override run.config
+        # scale the learning rate for DDP
+        self.config["parameters"]["base_lr"] = self.conn.world_size * self.config["parameters"]["base_lr"]
+        self.config["parameters"]["warmup_lr"] = self.conn.world_size * self.config["parameters"]["warmup_lr"]
+        self.config["parameters"]["min_lr"] = self.conn.world_size * self.config["parameters"]["min_lr"]
         self.current_epoch = 0
         self.best_val_metric = float("inf")
         self.model = self.get_model()
