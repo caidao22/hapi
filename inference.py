@@ -38,7 +38,7 @@ class inference:
             f"{config['inputdir']}/{load_variables[0]}_{config['step_interval_tag']}_{config['years']}.npy",
             mmap_mode="r",
         )  # read shape without loading the file
-        start_idx, end_idx = [fv.shape[1] * i // 100 for i in data_percentage_range]
+        start_idx, end_idx = [fv.shape[0] * i // 100 for i in data_percentage_range]
         fv = fv[start_idx:end_idx]
         self.grid_size = (fv.shape[-2], fv.shape[-1])
         if "mmap_file" in config and config["mmap_file"]:
@@ -62,7 +62,7 @@ class inference:
                     f"{config['inputdir']}/{load_variables[k]}_{config['step_interval_tag']}_{config['years']}.npy"
                 )
                 fv = fv[start_idx:end_idx]
-                print("done loading ", k)
+                print("done loading", load_variables[k])
                 data_array[k, :] = fv[:]
                 # copy_large(fv, k, config["mmap_file"], (len(load_variables), *fv.shape))
         if "mmap_file" in config and config["mmap_file"]:
@@ -88,7 +88,7 @@ class inference:
         self.lon = np.load(
             f"{config['inputdir']}/lon_{config['step_interval_tag']}_{config['years']}.npy"
         )
-        print("finished loading data")
+        print("finished loading data from ", date[0].astype("datetime64[h]"), "to ", date[-1].astype("datetime64[h]"))
         # set up normalization method for each variable
         if "custom_norm" in config and config["custom_norm"]:
             custom_norm = config["custom_norm"]
@@ -98,7 +98,7 @@ class inference:
             self.history_size = config["history_size"]
         else:
             self.history_size = 2
-        self.test_dataloader, _, _, _ = get_dataloaders(
+        _, self.test_dataloader, _, _ = get_dataloaders(
             # config["batch_size"],
             1,
             data_array,
