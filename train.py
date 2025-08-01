@@ -131,6 +131,10 @@ class trainer:
             self.criterion = self.weighted_mse
         if self.config["loss"] == "wmae":
             self.criterion = self.weighted_mae
+        # save learning rates that need to scaled with effective batch size
+        self.base_lr = self.config["parameters"]["base_lr"]
+        self.warmup_lr = self.config["parameters"]["warmup_lr"]
+        self.min_lr = self.config["parameters"]["min_lr"]
 
     def get_model(self):
         print_model = True
@@ -153,7 +157,7 @@ class trainer:
                 window_size=self.config["parameters"]["window_size"],
                 patch_norm=False,
                 drop_path_rate=0.1,
-                ape=True,  # absolute position embedding
+                ape=True,  # Combine absolute PE with relative PE
                 depths=tuple(map(int, self.config["parameters"]["depths"].split())),
                 num_heads=tuple(
                     len(self.config["in_variables"]) * 2**i for i in range(4)
@@ -223,7 +227,7 @@ class trainer:
             os.makedirs(filepath)
         self.config["checkpoint_path"] = filepath  # add a new entry
         if self.config["wandblogger"]:
-            if self.conn.isdistributed and self.conn.rank % 8 == 0:
+            if self.conn.isdistributed and self.conn.rank % 8 == 0: # culprit: wandb sweep does not work for multi-rank training since config parameters do not exist on some ranks
                 run = wandb.init(
                     dir=filepath,
                     project="swin-flood",
@@ -241,9 +245,9 @@ class trainer:
                 run.config
             )  # wandb sweep config may override run.config
         # scale the learning rate for DDP
-        self.config["parameters"]["base_lr"] = self.conn.world_size * self.config["parameters"]["base_lr"]
-        self.config["parameters"]["warmup_lr"] = self.conn.world_size * self.config["parameters"]["warmup_lr"]
-        self.config["parameters"]["min_lr"] = self.conn.world_size * self.config["parameters"]["min_lr"]
+        self.config["parameters"]["base_lr"] = self.config["batch_size"] * self.conn.world_size * self.base_lr
+        self.config["parameters"]["warmup_lr"] = self.config["batch_size"] * self.conn.world_size * self.warmup_lr
+        self.config["parameters"]["min_lr"] = self.config["batch_size"] * self.conn.world_size * self.min_lr
         self.current_epoch = 0
         self.best_val_metric = float("inf")
         self.model = self.get_model()
