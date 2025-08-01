@@ -36,7 +36,7 @@ def build_scheduler(config, optimizer, n_iter_per_epoch):
                 else num_steps_per_cycle
             ),
             cycle_mul=2.0,
-            cycle_decay=0.9,
+            cycle_decay=0.5,
             lr_min=config["parameters"]["min_lr"],
             warmup_lr_init=config["parameters"]["warmup_lr"],
             warmup_t=warmup_steps,
