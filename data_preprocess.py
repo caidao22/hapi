@@ -62,9 +62,12 @@ def LeapYearsBefore(year):
 nleapyears = LeapYearsBefore(start_year + years - 1) - LeapYearsBefore(start_year - 1)
 
 dem_data = np.nan_to_num(pd.read_csv("./dem_data.csv", header=None).to_numpy())
-dem_data = np.tile(
-    dem_data[30:286, 50:562], (24 // n * (years * 365 + nleapyears), 1, 1)
-)  # leap year has 366 days, 2008 is the first leap year in the selected time interval
+if regional_data:
+    dem_data = np.tile(
+        dem_data[30:286, :576], (24 // n * (years * 365 + nleapyears), 1, 1)
+    )  # leap year has 366 days, 2008 is the first leap year in the selected time interval
+else:
+    dem_data = np.title(dem_data, (24 // n * (years * 365 + nleapyears), 1, 1))
 np.save(f"{folder_path}/dem_{n}hr_{start_year}-{start_year+years-1}.npy", dem_data.astype(np.float32))
 
 #########################
@@ -105,7 +108,7 @@ for k in tqdm(range(len(load_variables))):
             print(data3d.shape)
             if regional_data:
                 data_list.append(
-                    np.nan_to_num(data3d[:, 30:286, 50:562])
+                    np.nan_to_num(data3d[:, 30:286, :576])
                 )  # masked_invalid
             else:
                 data_list.append(np.nan_to_num(data3d))  # masked_invalid
@@ -124,7 +127,7 @@ for k in tqdm(range(len(load_variables))):
         save_extra_info = False
         if regional_data:
             lat = ds1_slice.latitude.values[30:286]
-            lon = ds1_slice.longitude.values[50:562]
+            lon = ds1_slice.longitude.values[:576]
         else:
             lat = ds1_slice.latitude.values
             lon = ds1_slice.longitude.values
@@ -170,7 +173,7 @@ for k in tqdm(range(len(load_variables))):
             data3d = ds1_slice.data
             print(data3d.shape)
             if regional_data:
-                data_list.append(np.nan_to_num(data3d[:, :256, :512]))  # masked_invalid
+                data_list.append(np.nan_to_num(data3d[:, 30:286, :576]))  # masked_invalid
             else:
                 data_list.append(np.nan_to_num(data3d))  # masked_invalid
     dshape = data_list[-1].shape
