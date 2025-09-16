@@ -1,13 +1,13 @@
-  group: wandb_multivar_24hr_dt1_polaris_june19_2var_morehistory_wopt
+  group: multivar_24hr_dt1_lcrc_july01_wopt
   steps: 1
   step_interval_tag: 24hr # using 2-hrly data
   batch_size: 1
   in_variables: ['river_discharge_in_the_last_24_hours', 'runoff_water_equivalent', 'snow_depth_water_equivalent', 'soil_wetness_index', 'runoff', 'total_precipitation', 'total_evaporation', 'volumetric_soil_water_layer_1', 'surface_solar_radiation_downwards', '2m_temperature', 'dem']
   out_variables: ['river_discharge_in_the_last_24_hours', 'runoff_water_equivalent', 'snow_depth_water_equivalent', 'soil_wetness_index', 'runoff', 'total_precipitation', 'total_evaporation', 'volumetric_soil_water_layer_1', 'surface_solar_radiation_downwards', '2m_temperature', 'dem']
-  inputdir: /eagle/projects/generative_hydrology/flood_model/hongzh/small
-  # outdir: ./wandb_multivar_24hr_dt1_polaris_june19_2var_morehistory_wopt
-  years: '2022-2023'
-  outdir: ./tmp
+  # inputdir: /lcrc/project/generative_hydrology/hongzh/data_before_july21
+  inputdir: /lcrc/project/generative_hydrology/hongzh
+  years: '2005-2023'
+  outdir: ./multivar_24hr_dt1_lcrc_july01_wopt
   hot_start: false
   wandblogger: true
   no_validation: false
@@ -19,15 +19,15 @@
   #### Model parameters ####
   parameters:
     model: swinv2 # swinv2 or swinrope. swinv2 uses ape. swinrope uses rope 
-    patch_size: 4
-    window_size: 4
+    patch_size: 2
+    window_size: 8
     depths: '2 2 12'
     epochs: 18000
-    warmup_epochs: 5
+    warmup_epochs: 2
     weight_decay: 1e-8 # unused
-    base_lr: 2e-04
-    warmup_lr: 8e-08
-    min_lr: 8e-07
+    base_lr: 5e-05
+    warmup_lr: 2e-08
+    min_lr: 2e-07
     lr_scheduler_name: cosine
     lr_scheduler_epochs_per_cycle: 25
     lr_scheduler_decay_epochs: 25 # only for step lr

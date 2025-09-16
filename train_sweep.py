@@ -4,9 +4,11 @@ import os
 import wandb
 from train import trainer
 
+# This script works for single-GPU training only.
+
 parser = argparse.ArgumentParser()
 parser.add_argument(
-    "--yaml_config", default="./config/singlestep_univariate.yaml", type=str
+    "--yaml_config", default="./config/singlestep_24hr_dem_2var.yaml", type=str
 )
 args = parser.parse_args()
 
@@ -23,17 +25,17 @@ sweep_configuration = {
         "name": "train_loss", # train_loss or val_loss
     },
     "parameters": {
-        "epochs": {"value": 2},
-        "patch_size": {"values": [1, 2, 4, 8]},
+        "epochs": {"value": 20},
+        "patch_size": {"values": [1, 2]},
         "window_size": {"values": [8, 4, 2]},
         "depths": {
-            "values": ["4", "8", "12", "2 4", "2 8", "2 12", "2 2 4", "2 2 8", "2 2 12", "2 2 4 2", "2 2 8 2", "2 2 12 2"]
+            "values": ["2 4", "2 8", "2 12", "2 2 4", "2 2 8", "2 2 12"]
         },
     },
 }
 
 # Initialize sweep by passing in config.
-sweep_id = wandb.sweep(sweep=sweep_configuration, project="swin-flood-sweep")
+sweep_id = wandb.sweep(sweep=sweep_configuration, project="swin-flood-sweep-july23")
 
 # Start sweep job.
 wandb.agent(sweep_id, function=tr.train)
