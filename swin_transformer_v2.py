@@ -130,7 +130,9 @@ class WindowAttention(nn.Module):
             dtype=self.logit_scale.dtype,
         )
         relative_coords_table = (
-            torch.stack(torch.meshgrid([relative_coords_h, relative_coords_w], indexing="ij"))
+            torch.stack(
+                torch.meshgrid([relative_coords_h, relative_coords_w], indexing="ij")
+            )
             .permute(1, 2, 0)
             .contiguous()
             .unsqueeze(0)
@@ -153,7 +155,9 @@ class WindowAttention(nn.Module):
         # get pair-wise relative position index for each token inside the window
         coords_h = torch.arange(self.window_size[0])
         coords_w = torch.arange(self.window_size[1])
-        coords = torch.stack(torch.meshgrid([coords_h, coords_w], indexing="ij"))  # 2, Wh, Ww
+        coords = torch.stack(
+            torch.meshgrid([coords_h, coords_w], indexing="ij")
+        )  # 2, Wh, Ww
         coords_flatten = torch.flatten(coords, 1)  # 2, Wh*Ww
         relative_coords = (
             coords_flatten[:, :, None] - coords_flatten[:, None, :]
@@ -558,7 +562,7 @@ class BasicLayer(nn.Module):
                         drop_path[i] if isinstance(drop_path, list) else drop_path
                     ),
                     norm_layer=norm_layer,
-                    extra_norm=True if (depth>=18 and (i+1)%6==0) else False,
+                    extra_norm=True if (depth >= 18 and (i + 1) % 6 == 0) else False,
                     pretrained_window_size=pretrained_window_size,
                 )
                 for i in range(depth)
@@ -615,7 +619,13 @@ class PatchEmbed(nn.Module):
     """
 
     def __init__(
-        self, img_size=224, patch_size=4, in_chans=3, embed_dim=96, history_size=2, norm_layer=None
+        self,
+        img_size=224,
+        patch_size=4,
+        in_chans=3,
+        embed_dim=96,
+        history_size=2,
+        norm_layer=None,
     ):
         super().__init__()
         img_size = to_2tuple(img_size)
@@ -646,8 +656,8 @@ class PatchEmbed(nn.Module):
         assert (
             H == self.img_size[0] and W == self.img_size[1]
         ), f"Input image size ({H}*{W}) doesn't match model ({self.img_size[0]}*{self.img_size[1]})."
-        x = x.permute(0, 2, 1, 3, 4) # B T C H W -> B C T H W
-        x = self.proj(x) # B C T H W -> B C' 1 H/P W/P
+        x = x.permute(0, 2, 1, 3, 4)  # B T C H W -> B C T H W
+        x = self.proj(x)  # B C T H W -> B C' 1 H/P W/P
         x = x.permute(0, 3, 4, 1, 2)
         x = x.squeeze(-1)
         if self.norm is not None:
@@ -735,7 +745,7 @@ class SwinTransformerV2(nn.Module):
             patch_size=patch_size,
             in_chans=in_chans,
             embed_dim=embed_dim,
-            history_size = history_size,
+            history_size=history_size,
             norm_layer=norm_layer if self.patch_norm else None,
         )
         # num_patches = self.patch_embed.num_patches
@@ -745,7 +755,7 @@ class SwinTransformerV2(nn.Module):
         # absolute position embedding
         if self.ape:
             self.absolute_pos_embed = nn.Parameter(
-                #torch.zeros(1, num_patches, embed_dim)
+                # torch.zeros(1, num_patches, embed_dim)
                 torch.zeros(1, patches_resolution[0], patches_resolution[1], embed_dim)
             )
             trunc_normal_(self.absolute_pos_embed, std=0.02)
@@ -866,3 +876,19 @@ class SwinTransformerV2(nn.Module):
         )
         flops += self.num_features * self.out_chans
         return flops
+
+
+class PerceptualLoss(nn.Module):
+    def __init__(self, num_layers, features, criterion):
+        super().__init__()
+        self.num_layers = num_layers
+        self.features = features
+        self.criterion = criterion
+
+    def forward(self, pred, target):
+        loss = 0.0
+        _, pfeatures = self.features(pred)
+        _, tfeatures = self.features(target)
+        for pf, tf in zip(pfeatures, tfeatures):
+            loss = loss + self.criterion(pf, tf)
+        return loss

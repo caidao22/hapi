@@ -9,9 +9,9 @@ from distributed import all_reduce_list
 def get_dataloaders(
     batch_size,
     data_array,  # (C, T, H, W)
-    in_channels=[0], # allows to create a dataset with selected variables
+    in_channels=[0],  # allows to create a dataset with selected variables
     out_channels=[0],
-    custom_norm=[], # a list of identifiers, size=data_array.shape[0]
+    custom_norm=[],  # a list of identifiers, size=data_array.shape[0]
     history_size=2,
     split=(0.9, 0.1),
     distributed=None,
@@ -19,6 +19,7 @@ def get_dataloaders(
     steps=1,  # single step by default
     dt=1,  # stride for generating data, e.g. dt=2 for hourly data means the data interval is 2 hours, by default we do one step ahead
     dates=None,
+    masks=None,
 ):
     train_ds = ERA5Dataset(
         data_array[:, : int(data_array.shape[1] * split[0])],
@@ -45,32 +46,49 @@ def get_dataloaders(
     means = torch.zeros(len(in_channels))
     mins = torch.full((len(in_channels),), torch.finfo(means.dtype).max)
     maxs = torch.full((len(in_channels),), torch.finfo(means.dtype).min)
-    for batch_in, _, _ in train_dataloader: # batch_in: B T C H W
-        img = batch_in[:, 0] # B C H W
+    for batch_in, _, _ in train_dataloader:  # batch_in: B T C H W
+        img = batch_in[:, 0]  # B C H W
         img = img.view(img.shape[0], img.shape[1], -1)
-        means = means + img.mean(2).sum(0)
-        mins = torch.min(mins, img.amin(dim=(0,2)))
-        maxs = torch.max(maxs, img.amax(dim=(0,2)))
+        if masks is None:
+            means = means + img.mean(2).sum(0)
+        else:
+            means = means + torch.sum(img.sum(-1) / masks.sum((1, 2)), 0)
+        mins = torch.min(mins, img.amin(dim=(0, 2)))
+        maxs = torch.max(maxs, img.amax(dim=(0, 2)))
     if distributed:
         with torch.no_grad():
             means = torch.tensor(all_reduce_list(means.to(device), device=device))
-            mins = torch.tensor(all_reduce_list(mins.to(device), device=device, op=dist.ReduceOp.MIN))
-            maxs = torch.tensor(all_reduce_list(maxs.to(device), device=device, op=dist.ReduceOp.MAX))
+            mins = torch.tensor(
+                all_reduce_list(mins.to(device), device=device, op=dist.ReduceOp.MIN)
+            )
+            maxs = torch.tensor(
+                all_reduce_list(maxs.to(device), device=device, op=dist.ReduceOp.MAX)
+            )
     means = means / len(train_dataloader.dataset)
     stds = torch.zeros(len(in_channels))
     for batch_in, _, _ in train_dataloader:
         img = batch_in[:, 0]
         img = img.view(img.shape[0], img.shape[1], -1)
-        stds = (
-            stds + torch.sum(torch.pow(img - means.unsqueeze(1), 2), [0, 2]) / img.shape[-1]
-        )  # try to avoid overflow
+        flattened_mask = masks.view(masks.shape[0], -1)
+        if masks is not None:
+            stds = stds + torch.sum(
+                torch.sum(torch.pow(img - means.unsqueeze(1), 2) * flattened_mask, -1)
+                / flattened_mask.sum(-1),
+                0,
+            )
+        else:
+            stds = (
+                stds
+                + torch.sum(torch.pow(img - means.unsqueeze(1), 2), [0, 2])
+                / img.shape[-1]
+            )  # try to avoid overflow
     if distributed:
         with torch.no_grad():
             stds = torch.tensor(all_reduce_list(stds.to(device), device=device))
     stds = torch.sqrt(stds / len(train_dataloader.dataset))
     centers = means
     scales = stds
-    if custom_norm: # not empty
+    if custom_norm:  # not empty
         for i in in_channels:
             if custom_norm[i] == "minmax":
                 centers[i] = mins[i]
@@ -78,14 +96,14 @@ def get_dataloaders(
             if custom_norm[i] == "na":
                 centers[i] = 0
                 scales[i] = 1
-    train_ds.set_centers_scales(centers, scales) # set normalize flag to true
+    train_ds.set_centers_scales(centers, scales)  # set normalize flag to true
     if split[1] > 0:
         val_ds = ERA5Dataset(
             data_array[
                 :,
                 int(data_array.shape[1] * split[0]) : int(
                     data_array.shape[1] * (split[0] + split[1])
-                )
+                ),
             ],
             torch.get_default_dtype(),
             in_channels,
@@ -131,10 +149,10 @@ class ERA5Dataset(Dataset):
         data_dtype,
         in_channels,
         out_channels,
-        custom_norm=[], # customize normalization for each variable
+        custom_norm=[],  # customize normalization for each variable
         data_freq=1,  # data frequency
         dt=1,  # step size, by default one step ahead
-        history_size=2, # number of steps (past+current) in input
+        history_size=2,  # number of steps (past+current) in input
         future_size=1,  # number of future steps in target
         normalize=False,
         data_centers=None,
@@ -160,15 +178,22 @@ class ERA5Dataset(Dataset):
         self.dates = dates
 
     def __len__(self):
-        return self.data_array.shape[0] - (self.future_size + self.history_size - 1) * self.dt
+        return (
+            self.data_array.shape[0]
+            - (self.future_size + self.history_size - 1) * self.dt
+        )
 
     def __getitem__(self, index):
-        input_field = torch.from_numpy(self.data_array[index : index + self.dt * self.history_size : self.dt, self.in_channels]).to(
-            self.data_dtype
-        )
+        input_field = torch.from_numpy(
+            self.data_array[
+                index : index + self.dt * self.history_size : self.dt, self.in_channels
+            ]
+        ).to(self.data_dtype)
         target_field = torch.from_numpy(
             self.data_array[
-                index + self.dt * self.history_size : index + self.dt * (self.history_size + self.future_size) : self.dt,
+                index
+                + self.dt * self.history_size : index
+                + self.dt * (self.history_size + self.future_size) : self.dt,
                 self.out_channels,
             ]
         ).to(self.data_dtype)
@@ -189,7 +214,11 @@ class ERA5Dataset(Dataset):
 
     def _custom_normalize(self, img, channels):
         for i, c in enumerate(channels):
-            if self.custom_norm[c] == "std" or self.custom_norm[c] == "minmax" or self.custom_norm[c] == "na":
+            if (
+                self.custom_norm[c] == "std"
+                or self.custom_norm[c] == "minmax"
+                or self.custom_norm[c] == "na"
+            ):
                 center = self.centers[c]
                 scale = self.scales[c]
                 for _ in range(img.dim() - 2):

@@ -11,6 +11,11 @@ import os
 from dataloader import get_dataloaders
 from swin_transformer_v2 import SwinTransformerV2
 
+torch.backends.cudnn.allow_tf32 = False  # default is true
+torch.backends.cuda.matmul.allow_tf32 = True  # default is false
+torch.manual_seed(5)  # for reproducibility
+
+
 def copy_large(fv, k, mmap_file, shape, iterations=4):
     """Take multiple iterations to copy from a large array to a memmapped array to save memory consumption."""
     ind = np.round(np.linspace(0, fv.shape[0], iterations + 1)).astype(int)
@@ -72,11 +77,11 @@ class inference:
                 mode="r",
                 shape=(len(load_variables), *fv.shape),
             )
-        self.dem_mask = None
-        if "dem" in load_variables:
-            self.dem_mask = torch.from_numpy(
-                data_array[load_variables.index("dem"), 0] != 0
-            ).to(device=self.device)
+        masks = np.empty([len(load_variables), fv.shape[-2], fv.shape[-1]], dtype=bool)
+        for k in range(len(load_variables)):
+            masks[k] = np.all(data_array[k, :] == 0, axis=0)
+        masks = np.invert(masks)
+        self.masks = torch.from_numpy(masks).to(device=self.device)
         # add meta data
         date = np.load(
             f"{config['inputdir']}/date_{config['step_interval_tag']}_{config['years']}.npy"
@@ -88,7 +93,12 @@ class inference:
         self.lon = np.load(
             f"{config['inputdir']}/lon_{config['step_interval_tag']}_{config['years']}.npy"
         )
-        print("finished loading data from ", date[0].astype("datetime64[h]"), "to ", date[-1].astype("datetime64[h]"))
+        print(
+            "finished loading data from ",
+            date[0].astype("datetime64[h]"),
+            "to ",
+            date[-1].astype("datetime64[h]"),
+        )
         # set up normalization method for each variable
         if "custom_norm" in config and config["custom_norm"]:
             custom_norm = config["custom_norm"]
@@ -107,8 +117,9 @@ class inference:
             custom_norm=custom_norm,
             device=self.device,
             # split=(1, 0), # put all data into the train_loader (the first arg returned)
-            split=(0.9, 0.1), # same as training
+            split=(0.9, 0.1),  # same as training
             history_size=self.history_size,
+            masks=self.masks.to("cpu"),
             steps=config["steps"],
             dt=config[
                 "inference_dt"
@@ -120,8 +131,8 @@ class inference:
             self.weight = torch.tensor(config["loss_weights"], device=self.device)
         else:
             self.weight = torch.tensor(
-            [1] + [0] * (len(config["out_variables"]) - 1), device=self.device
-        )
+                [1] + [0] * (len(config["out_variables"]) - 1), device=self.device
+            )
         if self.config["loss"] == "l1_per_var":
             self.criterion = nn.L1Loss(reduction="none")
         if self.config["loss"] == "l1":
@@ -140,7 +151,10 @@ class inference:
         if "embed_dim" in self.config["parameters"]:
             embed_dim = self.config["parameters"]["embed_dim"]
         else:
-            embed_dim = len(self.config["in_variables"])* self.config["parameters"]["patch_size"] ** 2
+            embed_dim = (
+                len(self.config["in_variables"])
+                * self.config["parameters"]["patch_size"] ** 2
+            )
         if "use_checkpoint" in self.config["parameters"]:
             use_checkpoint = self.config["parameters"]["use_checkpoint"]
         else:
@@ -214,21 +228,16 @@ class inference:
         with torch.no_grad():
             for i, (input, target, _) in enumerate(self.val_dataloader):
                 pred_start = timeit.default_timer()
-                input, target = input.to(self.device), target[: target.shape[0]//self.config["steps"]].to(
-                    self.device
-                )
+                input, target = input.to(self.device), target[
+                    : target.shape[0] // self.config["steps"]
+                ].to(self.device)
                 output = self.model(input)
-                if self.dem_mask is not None:
-                    output, target = output * self.dem_mask, target * self.dem_mask
-                loss = self.criterion(output, target)
-                if self.dem_mask is not None:
-                    # correct the loss, ignoring maksed elements
-                    loss = (
-                        loss
-                        * self.grid_size[0]
-                        * self.grid_size[1]
-                        / torch.sum(self.dem_mask)
+                if self.masks is not None:
+                    output, target = (
+                        output * self.masks[: output.shape[-3]],
+                        target * self.masks[: target.shape[-3]],
                     )
+                loss = self.criterion(output, target)
                 pred_loss.append(loss.item())
                 pred_end = timeit.default_timer()
                 pred_time += pred_end - pred_start
