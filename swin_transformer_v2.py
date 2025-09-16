@@ -501,6 +501,36 @@ class PatchMerging(nn.Module):
         return flops
 
 
+class PatchUnmerge(nn.Module):
+    def __init__(self, input_resolution, dim, norm_layer=nn.LayerNorm):
+        super().__init__()
+        self.input_resolution = input_resolution
+        self.dim = dim
+        self.expand = nn.Linear(dim, 2 * dim, bias=False)
+        self.norm = norm_layer(dim // 2)
+
+    def forward(self, x):
+        """
+        x: B, H, W, C
+        """
+        H, W = self.input_resolution
+        B, Hx, Wx, C = x.shape
+        assert 4 * Hx * Wx == H * W, "input feature has wrong size"
+        x = self.expand(x)
+        x = x.reshape(B, Hx, Wx, 2, 2, C // 2)
+        x = torch.einsum("nhwpqc->nhpwqc", x)
+        x = x.reshape(B, Hx * 2, Wx * 2, C // 2)
+        x = self.norm(x)
+
+        return x
+
+    def flops(self):
+        H, W = self.input_resolution
+        flops = H * W * self.dim * 2 * self.dim
+        flops += H * W * self.dim * 2
+        return flops
+
+
 class BasicLayer(nn.Module):
     """A basic Swin Transformer layer for one stage.
 
@@ -607,6 +637,105 @@ class BasicLayer(nn.Module):
                 nn.init.constant_(blk.norm2.weight, 0)
 
 
+class BasicLayer_up(nn.Module):
+    """A basic Swin Transformer layer for one stage.
+
+    Args:
+        dim (int): Number of input channels.
+        input_resolution (tuple[int]): Input resolution.
+        depth (int): Number of blocks.
+        num_heads (int): Number of attention heads.
+        window_size (int): Local window size.
+        mlp_ratio (float): Ratio of mlp hidden dim to embedding dim.
+        qkv_bias (bool, optional): If True, add a learnable bias to query, key, value. Default: True
+        drop (float, optional): Dropout rate. Default: 0.0
+        attn_drop (float, optional): Attention dropout rate. Default: 0.0
+        drop_path (float | tuple[float], optional): Stochastic depth rate. Default: 0.0
+        norm_layer (nn.Module, optional): Normalization layer. Default: nn.LayerNorm
+        upsample (nn.Module | None, optional): upsample layer at the end of the layer. Default: None
+        use_checkpoint (bool): Whether to use checkpointing to save memory. Default: False.
+    """
+
+    def __init__(
+        self,
+        dim,
+        input_resolution,
+        depth,
+        num_heads,
+        window_size,
+        mlp_ratio=4.0,
+        qkv_bias=True,
+        drop=0.0,
+        attn_drop=0.0,
+        drop_path=0.0,
+        norm_layer=nn.LayerNorm,
+        upsample=None,
+        use_checkpoint=False,
+    ):
+
+        super().__init__()
+        self.dim = dim
+        self.input_resolution = input_resolution
+        self.depth = depth
+        self.use_checkpoint = use_checkpoint
+
+        # build blocks
+        self.blocks = nn.ModuleList(
+            [
+                SwinTransformerBlock(
+                    dim=dim,
+                    input_resolution=input_resolution,
+                    num_heads=num_heads,
+                    window_size=window_size,
+                    shift_size=0 if (i % 2 == 0) else window_size // 2,
+                    mlp_ratio=mlp_ratio,
+                    qkv_bias=qkv_bias,
+                    drop=drop,
+                    attn_drop=attn_drop,
+                    drop_path=(
+                        drop_path[i] if isinstance(drop_path, list) else drop_path
+                    ),
+                    norm_layer=norm_layer,
+                )
+                for i in range(depth)
+            ]
+        )
+
+        # patch merging layer
+        if upsample is not None:
+            self.upsample = PatchUnmerge(
+                input_resolution, dim=2 * dim, norm_layer=norm_layer
+            )
+        else:
+            self.upsample = None
+
+    def forward(self, x):
+        if self.upsample is not None:
+            x = self.upsample(x)
+        for blk in self.blocks:
+            if self.use_checkpoint:
+                x = checkpoint.checkpoint(blk, x, use_reentrant=False)
+            else:
+                x = blk(x)
+        return x
+
+    def flops(self):
+        flops = 0
+        for blk in self.blocks:
+            flops += blk.flops()
+        if self.upsample is not None:
+            flops += self.upsample.flops()
+        return flops
+
+    def _init_respostnorm(self):
+        for blk in self.blocks:
+            if isinstance(blk.norm1, nn.LayerNorm):
+                nn.init.constant_(blk.norm1.bias, 0)
+                nn.init.constant_(blk.norm1.weight, 0)
+                nn.init.constant_(blk.norm2.bias, 0)
+                nn.init.constant_(blk.norm2.weight, 0)
+
+
 class PatchEmbed(nn.Module):
     r"""Image to Patch Embedding
 
@@ -643,8 +772,11 @@ class PatchEmbed(nn.Module):
         self.embed_dim = embed_dim
         self.history_size = history_size
         self.proj = nn.Conv3d(
-            in_chans, embed_dim, kernel_size=(history_size,) + patch_size, stride=(history_size,) + patch_size
-        ) # use conv3d instead of conv2d to compress the time dimension
+            in_chans,
+            embed_dim,
+            kernel_size=(history_size,) + patch_size,
+            stride=(history_size,) + patch_size,
+        )  # use conv3d instead of conv2d to compress the time dimension
         if norm_layer is not None:
             self.norm = norm_layer(embed_dim)
         else:
@@ -675,6 +807,78 @@ class PatchEmbed(nn.Module):
         )
         if self.norm is not None:
             flops += Ho * Wo * self.embed_dim
+        return flops
+
+
+class PatchUnembed(nn.Module):
+    r"""Image to Patch Unembedding
+
+    Args:
+        img_size (int): Image size.  Default: 224.
+        patch_size (int): Patch token size. Default: 4.
+        embed_dim (int): Number of linear projection output channels. Default: 96.
+        out_chans (int): Number of output image channels. Default: 3.
+    """
+
+    def __init__(
+        self,
+        img_size=224,
+        patch_size=4,
+        embed_dim=96,
+        out_chans=3,
+    ):
+        super().__init__()
+        img_size = to_2tuple(img_size)
+        patch_size = to_2tuple(patch_size)
+        patches_resolution = [
+            img_size[0] // patch_size[0],
+            img_size[1] // patch_size[1],
+        ]
+        self.img_size = img_size
+        self.patch_size = patch_size
+        self.patches_resolution = patches_resolution
+        self.num_patches = patches_resolution[0] * patches_resolution[1]
+        self.out_chans = out_chans
+        self.embed_dim = embed_dim
+        self.expand = nn.Linear(
+            embed_dim, patch_size[0] * patch_size[1] * embed_dim, bias=False
+        )
+        self.proj = nn.Conv2d(embed_dim, out_chans, 1, 1, bias=False)  # point-wise conv
+
+    def forward(self, x):
+        B, H, W, C = x.shape
+        assert (
+            H == self.patches_resolution[0] and W == self.patches_resolution[1]
+        ), f"Input image size ({H}*{W}) doesn't match model ({self.img_size[0]}*{self.img_size[1]})."
+        x = self.expand(x)  # expand channels to num_patches * embed_dim
+        x = x.reshape(B, H, W, self.patch_size[0], self.patch_size[1], C)
+        x = torch.einsum("nhwpqc->nhpwqc", x)
+        x = x.reshape(B, H * self.patch_size[0], W * self.patch_size[1], C)
+        x = x.permute(0, 3, 1, 2)
+        x = self.proj(x)  # project from embeding dim to out_chans
+        return x
+
+    def flops(self):
+        Ho, Wo = self.patches_resolution
+        flops = (
+            Ho
+            * Wo
+            * self.patch_size[0]
+            * self.patch_size[1]
+            * self.patch_size[0]
+            * self.patch_size[1]
+            * self.embed_dim
+            * self.embed_dim
+        )
+        flops = (
+            flops
+            + Ho
+            * Wo
+            * self.patch_size[0]
+            * self.patch_size[1]
+            * self.embed_dim
+            * self.out_chans
+        )
         return flops
 
 
@@ -795,19 +999,58 @@ class SwinTransformerV2(nn.Module):
             )
             self.layers.append(layer)
 
-        # self.norm = norm_layer(self.num_features)
-        # self.avgpool = nn.AdaptiveAvgPool1d(1)
-        self.head = nn.Linear(
-            embed_dim * 2 ** (self.num_layers - 1),
-            self.out_chans
-            * self.patch_size
-            * self.patch_size
-            * 2 ** (2 * self.num_layers - 2),
-            bias=False,
+        # recover from the embedded dimension to the image dimension
+        # self.unproj = nn.ConvTranspose2d(
+        #     in_channels=embed_dim,
+        #     out_channels=self.out_chans,
+        #     kernel_size=self.patch_size,
+        #     stride=self.patch_size,
+        #     padding=0,
+        #     bias=False,
+        # )
+        self.unembed = PatchUnembed(
+            img_size=img_size,
+            patch_size=patch_size,
+            embed_dim=embed_dim,
+            out_chans=out_chans,
         )
+        self.layers_up = nn.ModuleList()
+        self.layers_concat_linear = nn.ModuleList()
+        for i_layer in range(self.num_layers - 1):
+            concat_linear = nn.Linear(
+                2 * int(embed_dim * 2 ** (self.num_layers - 1 - i_layer)),
+                int(embed_dim * 2 ** (self.num_layers - 1 - i_layer)),
+                bias=False,
+            )
+            layer_up = BasicLayer_up(
+                dim=int(embed_dim * 2 ** (self.num_layers - 2 - i_layer)),
+                input_resolution=(
+                    patches_resolution[0] // (2 ** (self.num_layers - 2 - i_layer)),
+                    patches_resolution[1] // (2 ** (self.num_layers - 2 - i_layer)),
+                ),
+                depth=depths[self.num_layers - 2 - i_layer],
+                num_heads=num_heads[self.num_layers - 2 - i_layer],
+                window_size=window_size,
+                mlp_ratio=self.mlp_ratio,
+                qkv_bias=qkv_bias,
+                drop=drop_rate,
+                attn_drop=attn_drop_rate,
+                drop_path=dpr[
+                    sum(depths[: self.num_layers - 2 - i_layer]) : sum(
+                        depths[: self.num_layers - 2 - i_layer + 1]
+                    )
+                ],
+                norm_layer=norm_layer,
+                upsample=PatchUnmerge,
+                use_checkpoint=use_checkpoint,
+            )
+            self.layers_up.append(layer_up)
+            self.layers_concat_linear.append(concat_linear)
 
         self.apply(self._init_weights)
         for bly in self.layers:
+            bly._init_respostnorm()
+        for bly in self.layers_up:
             bly._init_respostnorm()
 
     def _init_weights(self, m):
@@ -832,35 +1075,33 @@ class SwinTransformerV2(nn.Module):
         if self.ape:
             x = x + self.absolute_pos_embed
         x = self.pos_drop(x)
-
-        for layer in self.layers:
-            x = layer(x)
+        skips = []
+        for i, layer in enumerate(self.layers):
+            if i < self.num_layers - 1:
+                x = layer(x)
+                skips.append(x)
 
         # x = self.norm(x)  # B L C
         # x = self.avgpool(x.transpose(1, 2))  # B C 1
         # x = torch.flatten(x, 1)
-        return x
+        return x, skips
 
-    def forward_head(self, x: torch.Tensor) -> torch.Tensor:
-        B, h, w, _ = x.shape
-        x = self.head(x)
-        x = x.reshape(
-            shape=(
-                B,
-                h,
-                w,
-                self.patch_size * 2 ** (self.num_layers - 1),
-                self.patch_size * 2 ** (self.num_layers - 1),
-                self.out_chans,
-            )
-        )
-        x = torch.einsum("nhwpqc->nchpwq", x)
-        x = x.reshape(shape=(B, 1, self.out_chans, self.img_size[0], self.img_size[1]))
+    def forward_up(self, x: torch.Tensor, skips: list[torch.Tensor]) -> torch.Tensor:
+        for i, layer in enumerate(self.layers_up):
+            x = torch.cat([x, skips[self.num_layers - 2 - i]], -1)
+            x = self.layers_concat_linear[i](x)
+            x = layer(x)
+        # x = x.permute(0, 3, 1, 2)  # B H W C -> B C H W
+        # x = self.unproj(x)
+        x = self.unembed(x)
+        x = x.unsqueeze(1)
         return x
 
     def forward(self, x):
-        x = self.forward_features(x)
-        x = self.forward_head(x)
+        x, skips = self.forward_features(x)
+        bottleneck = self.layers[-1]
+        x = bottleneck(x)
+        x = self.forward_up(x, skips)
         return x
 
     def flops(self):
