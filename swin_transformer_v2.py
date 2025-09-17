@@ -12,6 +12,7 @@ import torch.nn.functional as F
 import torch.utils.checkpoint as checkpoint
 from timm.layers import DropPath, to_2tuple, trunc_normal_
 import numpy as np
+from einops import rearrange
 
 
 class Mlp(nn.Module):
@@ -51,9 +52,7 @@ def window_partition(x, window_size):
     """
     B, H, W, C = x.shape
     x = x.view(B, H // window_size, window_size, W // window_size, window_size, C)
-    windows = (
-        x.permute(0, 1, 3, 2, 4, 5).contiguous().view(-1, window_size, window_size, C)
-    )
+    windows = rearrange(x, "B H W1 W W2 C -> (B H W) W1 W2 C")
     return windows
 
 
@@ -72,7 +71,7 @@ def window_reverse(windows, window_size, H, W):
     x = windows.view(
         B, H // window_size, W // window_size, window_size, window_size, -1
     )
-    x = x.permute(0, 1, 3, 2, 4, 5).contiguous().view(B, H, W, -1)
+    x = rearrange(x, "B H W W1 W2 C -> B (H W1) (W W2) C")
     return x
 
 
@@ -129,13 +128,11 @@ class WindowAttention(nn.Module):
             self.window_size[1],
             dtype=self.logit_scale.dtype,
         )
-        relative_coords_table = (
+        relative_coords_table = rearrange(
             torch.stack(
                 torch.meshgrid([relative_coords_h, relative_coords_w], indexing="ij")
-            )
-            .permute(1, 2, 0)
-            .contiguous()
-            .unsqueeze(0)
+            ),
+            "P H W -> 1 H W P",
         )  # 1, 2*Wh-1, 2*Ww-1, 2
         if pretrained_window_size[0] > 0:
             relative_coords_table[:, :, :, 0] /= pretrained_window_size[0] - 1
@@ -162,9 +159,9 @@ class WindowAttention(nn.Module):
         relative_coords = (
             coords_flatten[:, :, None] - coords_flatten[:, None, :]
         )  # 2, Wh*Ww, Wh*Ww
-        relative_coords = relative_coords.permute(
-            1, 2, 0
-        ).contiguous()  # Wh*Ww, Wh*Ww, 2
+        relative_coords = rearrange(
+            relative_coords, "P H W -> H W P"
+        )  # Wh*Ww, Wh*Ww, 2
         relative_coords[:, :, 0] += self.window_size[0] - 1  # shift to start from 0
         relative_coords[:, :, 1] += self.window_size[1] - 1
         relative_coords[:, :, 0] *= 2 * self.window_size[1] - 1
@@ -200,7 +197,7 @@ class WindowAttention(nn.Module):
                 )
             )
         qkv = F.linear(input=x, weight=self.qkv.weight, bias=qkv_bias)
-        qkv = qkv.reshape(B_, N, 3, self.num_heads, -1).permute(2, 0, 3, 1, 4)
+        qkv = rearrange(qkv, "B N (qkv H D) -> qkv B H N D", H=self.num_heads, qkv=3)
         q, k, v = (
             qkv[0],
             qkv[1],
@@ -225,9 +222,9 @@ class WindowAttention(nn.Module):
             self.window_size[0] * self.window_size[1],
             -1,
         )  # Wh*Ww,Wh*Ww,nH
-        relative_position_bias = relative_position_bias.permute(
-            2, 0, 1
-        ).contiguous()  # nH, Wh*Ww, Wh*Ww
+        relative_position_bias = rearrange(
+            relative_position_bias, "H W N -> N H W"
+        )  # nH, Wh*Ww, Wh*Ww
         relative_position_bias = 16 * torch.sigmoid(relative_position_bias)
         attn = attn + relative_position_bias.unsqueeze(0)
 
@@ -243,7 +240,7 @@ class WindowAttention(nn.Module):
 
         attn = self.attn_drop(attn)
 
-        x = (attn @ v).transpose(1, 2).reshape(B_, N, C)
+        x = rearrange(attn @ v, "B H N C -> B N (H C)")
         x = self.proj(x)
         x = self.proj_drop(x)
         return x
@@ -517,9 +514,7 @@ class PatchUnmerge(nn.Module):
         B, Hx, Wx, C = x.shape
         assert 4 * Hx * Wx == H * W, "input feature has wrong size"
         x = self.expand(x)
-        x = x.reshape(B, Hx, Wx, 2, 2, C // 2)
-        x = torch.einsum("nhwpqc->nhpwqc", x)
-        x = x.reshape(B, Hx * 2, Wx * 2, C // 2)
+        x = rearrange(x, "B Hx Wx (P Q C) -> B (Hx P) (Wx Q) C", P=2, Q=2)
         x = self.norm(x)
 
         return x
@@ -788,10 +783,9 @@ class PatchEmbed(nn.Module):
         assert (
             H == self.img_size[0] and W == self.img_size[1]
         ), f"Input image size ({H}*{W}) doesn't match model ({self.img_size[0]}*{self.img_size[1]})."
-        x = x.permute(0, 2, 1, 3, 4)  # B T C H W -> B C T H W
+        x = rearrange(x, "B T C H W -> B C T H W")
         x = self.proj(x)  # B C T H W -> B C' 1 H/P W/P
-        x = x.permute(0, 3, 4, 1, 2)
-        x = x.squeeze(-1)
+        x = rearrange(x, "B C T H W -> B H W (C T)")
         if self.norm is not None:
             x = self.norm(x)
         return x
@@ -851,10 +845,12 @@ class PatchUnembed(nn.Module):
             H == self.patches_resolution[0] and W == self.patches_resolution[1]
         ), f"Input image size ({H}*{W}) doesn't match model ({self.img_size[0]}*{self.img_size[1]})."
         x = self.expand(x)  # expand channels to num_patches * embed_dim
-        x = x.reshape(B, H, W, self.patch_size[0], self.patch_size[1], C)
-        x = torch.einsum("nhwpqc->nhpwqc", x)
-        x = x.reshape(B, H * self.patch_size[0], W * self.patch_size[1], C)
-        x = x.permute(0, 3, 1, 2)
+        x = rearrange(
+            x,
+            "B H W (P1 P2 C) -> B C (H P1) (W P2)",
+            P1=self.patch_size[0],
+            P2=self.patch_size[1],
+        )
         x = self.proj(x)  # project from embeding dim to out_chans
         return x
 
