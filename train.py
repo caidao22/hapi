@@ -131,6 +131,9 @@ class trainer:
             self.weight = torch.tensor(
             [1] + [0] * (len(config["out_variables"]) - 1), device=self.device
         )
+        self.loss_step_decay = None
+        if "loss_step_decay" in config:
+            self.loss_step_decay = torch.tensor([config["loss_step_decay"]**i for i in range(config["steps"])], device=self.device)
         if self.config["loss"] == "l1_per_var":
             self.criterion = nn.L1Loss(reduction="none")
         if self.config["loss"] == "l1":
@@ -225,8 +228,12 @@ class trainer:
         return wmse
 
     def weighted_mae(self, output, target):
-        weight = self.weight[None, :, None, None]
-        wmae = (weight * torch.abs(output - target)).mean()
+        weight = self.weight[None, :, None, None] # variable dimension
+        if self.loss_step_decay is not None:
+            dfactor = self.loss_step_decay[:, None, None, None] # time dimension
+            wmae = (dfactor * weight * torch.abs(output - target)).mean()
+        else:
+            wmae = (weight * torch.abs(output - target)).mean()
         return wmae
 
     def train(self):
@@ -287,6 +294,7 @@ class trainer:
                     f"Pretraindir is the same with outdir: {filepath}"
                 )
             self.restore_checkpoint(load_best=False, filepath=self.config["pretraindir"], modelonly=True)
+            self.best_val_metric = float("inf") # reset the best metric
         for epoch in range(self.current_epoch, self.config["parameters"]["epochs"]):
             if self.conn.isdistributed:
                 self.train_sampler.set_epoch(epoch)
