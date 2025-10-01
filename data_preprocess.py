@@ -1,5 +1,6 @@
 import numpy as np
 import xarray as xr
+import xesmf as xe # for regridding
 import matplotlib.pyplot as plt
 import pygrib
 import imageio
@@ -13,7 +14,6 @@ import sys
 save_extra_info = True
 regional_data = True  # George are: 64:128, 320:384
 
-# folder_path = "./preprocessed_data"
 folder_path = "/lcrc/project/generative_hydrology/hongzh"
 if not os.path.exists(folder_path):
     os.makedirs(folder_path)
@@ -31,25 +31,12 @@ n = 24  # step size in the data
 years = 19  # range of the data
 start_year = 2005
 
-# Original index range
-# ERA5
-# long: 39:551 [-121.1, -70] 512P    [-124, -]
-# lat:  17:273 [51.3,  25.8] 256P    [ 53, -]
-# Glofas
-# long [-120, -65]
-# lat [50, 20]
-#
 # US range
 # long [-113, -55] lat [50, 25]
 #
-# New index range
-# Glofas
-# long [-119.975, -68.875] 512P
-# lat [49.975, 24.475] 256P
-# ERA5
-# long [-120, -68.9] 512P -> 50:562
-# lat [50, 24.5] 256P  ->    30:286
-
+#       Range      Index    Points  Selection
+# lon  [-125, -66]  0:576     576   [-125, -67.5]
+# lat  [53,    24]  30:286    256   [50,    24.5]
 
 ###################
 #  process DEM data
@@ -68,7 +55,36 @@ if regional_data:
     )  # leap year has 366 days, 2008 is the first leap year in the selected time interval
 else:
     dem_data = np.title(dem_data, (24 // n * (years * 365 + nleapyears), 1, 1))
-np.save(f"{folder_path}/dem_{n}hr_{start_year}-{start_year+years-1}.npy", dem_data.astype(np.float32))
+np.save(
+    f"{folder_path}/dem_{n}hr_{start_year}-{start_year+years-1}.npy",
+    dem_data.astype(np.float32),
+)
+
+######################
+#  process UPAREA data
+######################
+ds = xr.open_dataset("uparea_glofas_v4_0.nc")
+print(ds)
+# Target grid
+lon_new = np.arange(-180, 180, 0.1)   # step = 0.1
+lat_new = np.arange(90, -60, -0.1)    # step = -0.1 (north → south)
+target_grid = xr.Dataset(
+    {
+        "lon": (["lon"], lon_new),
+        "lat": (["lat"], lat_new),
+    }
+)
+regridder = xe.Regridder(ds, target_grid, method="bilinear")
+ds_regrid = regridder(ds)
+ds = ds_regrid.sel(lon=slice(-125.001, -67.5), lat=slice(50.001, 24.5)) # add small value 0.001 to include the boundary points
+if regional_data:
+    uparea_data = np.tile(np.nan_to_num(ds["uparea"].data), (24 // n * (years * 365 + nleapyears), 1, 1))  # leap year has 366 days, 2008 is the first leap year in the selected time interval
+else:
+    uparea_data = np.title(np.nan_to_num(ds["uparea"].data), (24 // n * (years * 365 + nleapyears), 1, 1))
+np.save(
+    f"{folder_path}/uparea_{n}hr_{start_year}-{start_year+years-1}.npy",
+    uparea_data.astype(np.float32),
+)
 
 #########################
 #  process ERA5-Land data
@@ -83,7 +99,9 @@ for k in tqdm(range(len(load_variables))):
         )
         # The data files for some variables contain data for the last day of 1999. Some data files do not have the step dimension and instead flatten this dimension with the time dimension. Thus we select data based on a date range.
         for var in ds1.data_vars:
-            ds1_slice = ds1[var].sel(time=slice(f"{start_year+i}-01-01", f"{start_year+i}-12-31"))
+            ds1_slice = ds1[var].sel(
+                time=slice(f"{start_year+i}-01-01", f"{start_year+i}-12-31")
+            )
             ds1_slice_data = ds1_slice.data
             if (
                 ds1_slice_data.ndim == 4
@@ -103,7 +121,9 @@ for k in tqdm(range(len(load_variables))):
                 -1, ds1_slice_data.shape[-2], ds1_slice_data.shape[-1]
             )  # flatten time and (possible) step dimensions
             if load_variables[k] != "2m_temperature" and np.nanmin(data3d) < 0:
-                print(f"Clipping negative values for {load_variables[k]} year {start_year+i}")
+                print(
+                    f"Clipping negative values for {load_variables[k]} year {start_year+i}"
+                )
                 data3d = data3d.clip(0)
             print(data3d.shape)
             if regional_data:
@@ -137,10 +157,12 @@ for k in tqdm(range(len(load_variables))):
     if dates_list:
         np.save(f"{folder_path}/date_{n}hr_{start_year}-{start_year+years-1}.npy", date)
         np.save(
-            f"{folder_path}/lat_{n}hr_{start_year}-{start_year+years-1}.npy", lat.astype(np.float32)
+            f"{folder_path}/lat_{n}hr_{start_year}-{start_year+years-1}.npy",
+            lat.astype(np.float32),
         )
         np.save(
-            f"{folder_path}/lon_{n}hr_{start_year}-{start_year+years-1}.npy", lon.astype(np.float32)
+            f"{folder_path}/lon_{n}hr_{start_year}-{start_year+years-1}.npy",
+            lon.astype(np.float32),
         )
     np.save(
         f"{folder_path}/{load_variables[k]}_{n}hr_{start_year}-{start_year+years-1}.npy",
@@ -169,11 +191,15 @@ for k in tqdm(range(len(load_variables))):
             engine="cfgrib",
         )
         for var in ds1.data_vars:
-            ds1_slice = ds1[var].sel(time=slice(f"{start_year+i}-01-01", f"{start_year+i}-12-31"))
+            ds1_slice = ds1[var].sel(
+                time=slice(f"{start_year+i}-01-01", f"{start_year+i}-12-31")
+            )
             data3d = ds1_slice.data
             print(data3d.shape)
             if regional_data:
-                data_list.append(np.nan_to_num(data3d[:, 30:286, :576]))  # masked_invalid
+                data_list.append(
+                    np.nan_to_num(data3d[:, 30:286, :576])
+                )  # masked_invalid
             else:
                 data_list.append(np.nan_to_num(data3d))  # masked_invalid
     dshape = data_list[-1].shape
