@@ -127,10 +127,12 @@ class trainer:
         # Choose variables for loss calculations
         if "loss_weights" in config:
             self.weight = torch.tensor(config["loss_weights"], device=self.device)
+            self.num_forcing = len(config["loss_weights"]) - np.nonzero(config["loss_weights"])[0][-1] - 1 # number of forcing variables at the end
         else:
             self.weight = torch.tensor(
             [1] + [0] * (len(config["out_variables"]) - 1), device=self.device
         )
+            self.num_forcing = len(config["out_variables"]) - 1
         self.loss_step_decay = None
         if "loss_step_decay" in config:
             self.loss_step_decay = torch.tensor([config["loss_step_decay"]**i for i in range(config["steps"])], device=self.device)
@@ -390,7 +392,7 @@ class trainer:
                     output = output * self.masks[:output.shape[-3]]
                 pred.append(output)
                 input = torch.cat((input[:, 1:], input[:,0:1]), dim=1) # shift the input
-                input[:,-1,:output.shape[-3]-1] = output[:,0,:output.shape[-3]-1] # exclude the last variable dem
+                input[:,-1,:output.shape[-3]-self.num_forcing] = output[:,0,:output.shape[-3]-self.num_forcing] # exclude forcing variable, which are assumed to be the last variables
                 if self.ploss_model is not None:
                     ploss = 0.0
                     input_target = torch.cat((input[:, :-1], target[:, j:j+1]), dim=1)
@@ -413,7 +415,7 @@ class trainer:
                     print(
                         "        [%d, %5d] | train loss per variable:" % (epoch + 1, i + 1)+ "".join((" %1.2e " % x) for x in loss.detach().cpu().numpy())
                     )
-                loss = torch.mean(loss[:-1]) # exclude DEM
+                loss = torch.mean(loss[:-self.num_forcing]) # exclude forcing variables
             if self.ploss_model is not None: loss = loss + ploss
             loss.backward()
             self.optimizer.step()
@@ -458,7 +460,7 @@ class trainer:
                         output = output * self.masks[:output.shape[-3]]
                     pred.append(output)
                     input = torch.cat((input[:, 1:], input[:,0:1]), dim=1) # shift the input
-                    input[:,-1,:output.shape[-3]-1] = output[:,0,:output.shape[-3]-1] # exclude the last variable dem
+                    input[:,-1,:output.shape[-3]-self.num_forcing] = output[:,0,:output.shape[-3]-self.num_forcing] # exclude forcing variable, which are assumed to be the last variables
                     if self.ploss_model is not None:
                         ploss = 0.0
                         input_target = torch.cat((input[:, :-1], target[:, j:j+1]), dim=1)

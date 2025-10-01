@@ -129,10 +129,12 @@ class inference:
         print("finished creating test dataset")
         if "loss_weights" in config:
             self.weight = torch.tensor(config["loss_weights"], device=self.device)
+            self.num_forcing = len(config["loss_weights"]) - np.nonzero(config["loss_weights"])[0][-1] - 1 # number of forcing variables at the end
         else:
             self.weight = torch.tensor(
                 [1] + [0] * (len(config["out_variables"]) - 1), device=self.device
             )
+            self.num_forcing = len(config["out_variables"]) - 1
         if self.config["loss"] == "l1_per_var":
             self.criterion = nn.L1Loss(reduction="none")
         if self.config["loss"] == "l1":

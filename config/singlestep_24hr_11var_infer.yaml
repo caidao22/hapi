@@ -1,5 +1,5 @@
-  group: multivar_24hr_dt1_lcrc_july01_wopt
-  steps: 1
+  group: multivar_24hr_dt1_lcrc_sep16_v2
+  steps: 3
   step_interval_tag: 24hr # using 2-hrly data
   batch_size: 1
   in_variables: ['river_discharge_in_the_last_24_hours', 'runoff_water_equivalent', 'snow_depth_water_equivalent', 'soil_wetness_index', 'runoff', 'total_precipitation', 'total_evaporation', 'volumetric_soil_water_layer_1', 'surface_solar_radiation_downwards', '2m_temperature', 'dem']
@@ -7,13 +7,14 @@
   # inputdir: /lcrc/project/generative_hydrology/hongzh/data_before_july21
   inputdir: /lcrc/project/generative_hydrology/hongzh
   years: '2005-2023'
-  outdir: ./multivar_24hr_dt1_lcrc_july01_wopt
+  # outdir: ./multivar_24hr_dt1_lcrc_sep16_v2
+  outdir: ./multivar_72hr_dt1_lcrc_sep16_v2_finetune
   hot_start: false
   wandblogger: true
   no_validation: false
   loss: l1_per_var # l1 or wmse or wmae or l1_per_var
   #### Optional ####
-  loss_weights: [1, 1, 1, 1, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0] # only affect wmae and wmse
+  loss_weights: [1.0, 0.14, 50, 0.04, 0.17, 0.14, 250, 0.04, 0.04, 0.04, 0] # only affect wmae and wmse
   custom_norm: ['log1p', 'std', 'minmax', 'na', 'std', 'std', 'na', 'std', 'std', 'std', 'std']
   history_size: 2
   #### Model parameters ####
