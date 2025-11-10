@@ -214,7 +214,14 @@ class ERA5Dataset(Dataset):
         if self.normalize:
             input_field = self.norm_func(input_field, self.in_channels)
             target_field = self.norm_func(target_field, self.out_channels)
-        return input_field, target_field, index
+        # indices as a tensor (shape: [self.future_size], dtype: long)
+        target_idx = torch.arange(
+            index + self.dt * self.history_size,
+            index + self.dt * (self.history_size + self.future_size),
+            self.dt,
+            dtype=torch.long,
+        )
+        return input_field, target_field, target_idx
 
     def _normalize(self, img, channels):
         centers = self.centers[channels]
