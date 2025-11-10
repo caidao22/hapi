@@ -135,13 +135,15 @@ def get_dataloaders(
             ),
         )
         if distributed:
-            val_sampler = DistributedSampler(val_ds)  # shuffles by default
+            val_sampler = DistributedSampler(
+                val_ds, shuffle=False
+            )  # no need to shuffle for validation
         else:
             val_sampler = None
         val_dataloader = DataLoader(
             val_ds,
             batch_size=batch_size,
-            shuffle=(val_sampler is None),
+            shuffle=False,  # no need to shuffle for validation
             sampler=val_sampler,
             pin_memory=torch.cuda.is_available(),
         )
