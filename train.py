@@ -29,8 +29,11 @@ from torch.nn.modules.utils import consume_prefix_in_state_dict_if_present
 from swin_transformer_rope import RoPESwinTransformer
 from swin_transformer_v2 import SwinTransformerV2, PerceptualLoss
 
-torch.backends.cudnn.allow_tf32 = False # default is true
-torch.backends.cuda.matmul.allow_tf32 = True # default is false
+torch.backends.cudnn.allow_tf32 = False  # default is true
+torch.backends.cuda.matmul.allow_tf32 = True  # default is false
+
+print_summary = True
+
 
 class trainer:
     def __init__(self, config, args):
@@ -121,21 +124,40 @@ class trainer:
             history_size=self.history_size,
             masks=self.masks.to("cpu"),
         )
+        if print_summary and ismain():
+            print("========================================================")
+            print("Variable          Center        Scale        Nonzeromins")
+            print("========================================================")
+            ds = self.train_dataloader.dataset
+            for i, var in enumerate(config["in_variables"]):
+                print(
+                    "%-16.16s    %10.3e    %10.3e    %10.3e"
+                    % (var, ds.centers[i], ds.scales[i], ds.nonzeromins[i])
+                )
+            print("========================================================")
+
         self.print_rate = max(
             1, len(self.train_dataloader) // 4
         )  # frequency of printing the details
         # Choose variables for loss calculations
         if "loss_weights" in config:
             self.weight = torch.tensor(config["loss_weights"], device=self.device)
-            self.num_forcing = len(config["loss_weights"]) - np.nonzero(config["loss_weights"])[0][-1] - 1 # number of forcing variables at the end
+            self.num_forcing = (
+                len(config["loss_weights"])
+                - np.nonzero(config["loss_weights"])[0][-1]
+                - 1
+            )  # number of forcing variables at the end
         else:
             self.weight = torch.tensor(
-            [1] + [0] * (len(config["out_variables"]) - 1), device=self.device
-        )
+                [1] + [0] * (len(config["out_variables"]) - 1), device=self.device
+            )
             self.num_forcing = len(config["out_variables"]) - 1
         self.loss_step_decay = None
         if "loss_step_decay" in config:
-            self.loss_step_decay = torch.tensor([config["loss_step_decay"]**i for i in range(config["steps"])], device=self.device)
+            self.loss_step_decay = torch.tensor(
+                [config["loss_step_decay"] ** i for i in range(config["steps"])],
+                device=self.device,
+            )
         if self.config["loss"] == "l1_per_var":
             self.criterion = nn.L1Loss(reduction="none")
         if self.config["loss"] == "l1":
@@ -150,11 +172,13 @@ class trainer:
         self.min_lr = self.config["parameters"]["min_lr"]
 
     def get_model(self):
-        print_model = True
         if "embed_dim" in self.config["parameters"]:
             embed_dim = self.config["parameters"]["embed_dim"]
         else:
-            embed_dim = len(self.config["in_variables"])* self.config["parameters"]["patch_size"] ** 2
+            embed_dim = (
+                len(self.config["in_variables"])
+                * self.config["parameters"]["patch_size"] ** 2
+            )
         if "use_checkpoint" in self.config["parameters"]:
             use_checkpoint = self.config["parameters"]["use_checkpoint"]
         else:
@@ -177,7 +201,7 @@ class trainer:
                 ),
                 use_checkpoint=use_checkpoint,
             ).to(self.device, dtype=torch.get_default_dtype())
-        elif self.config["parameters"]["model"] == "swinrope": #TODO: add history_size
+        elif self.config["parameters"]["model"] == "swinrope":  # TODO: add history_size
             model = RoPESwinTransformer(
                 img_size=self.grid_size,
                 in_chans=len(self.config["in_variables"]),
@@ -208,7 +232,7 @@ class trainer:
                 output_device=self.conn.gpu,
                 static_graph=True,
             )
-        if print_model and ismain():
+        if print_summary and ismain():
             from torchinfo import summary
 
             summary(
@@ -230,9 +254,9 @@ class trainer:
         return wmse
 
     def weighted_mae(self, output, target):
-        weight = self.weight[None, :, None, None] # variable dimension
+        weight = self.weight[None, :, None, None]  # variable dimension
         if self.loss_step_decay is not None:
-            dfactor = self.loss_step_decay[:, None, None, None] # time dimension
+            dfactor = self.loss_step_decay[:, None, None, None]  # time dimension
             wmae = (dfactor * weight * torch.abs(output - target)).mean()
         else:
             wmae = (weight * torch.abs(output - target)).mean()
@@ -244,7 +268,9 @@ class trainer:
             os.makedirs(filepath)
         self.config["checkpoint_path"] = filepath  # add a new entry
         if self.config["wandblogger"]:
-            if self.conn.isdistributed and self.conn.rank % 8 == 0: # culprit: wandb sweep does not work for multi-rank training since config parameters do not exist on some ranks
+            if (
+                self.conn.isdistributed and self.conn.rank % 8 == 0
+            ):  # culprit: wandb sweep does not work for multi-rank training since config parameters do not exist on some ranks
                 run = wandb.init(
                     dir=filepath,
                     project="swin-flood",
@@ -262,15 +288,23 @@ class trainer:
                 run.config
             )  # wandb sweep config may override run.config
         # scale the learning rate for DDP
-        self.config["parameters"]["base_lr"] = self.config["batch_size"] * self.conn.world_size * self.base_lr
-        self.config["parameters"]["warmup_lr"] = self.config["batch_size"] * self.conn.world_size * self.warmup_lr
-        self.config["parameters"]["min_lr"] = self.config["batch_size"] * self.conn.world_size * self.min_lr
+        self.config["parameters"]["base_lr"] = (
+            self.config["batch_size"] * self.conn.world_size * self.base_lr
+        )
+        self.config["parameters"]["warmup_lr"] = (
+            self.config["batch_size"] * self.conn.world_size * self.warmup_lr
+        )
+        self.config["parameters"]["min_lr"] = (
+            self.config["batch_size"] * self.conn.world_size * self.min_lr
+        )
         self.current_epoch = 0
         self.best_val_metric = float("inf")
         self.model = self.get_model()
         self.ploss_model = None
         if "perceptual_loss" in self.config and self.config["perceptual_loss"] != 0:
-            self.ploss_model = PerceptualLoss(self.model.num_layers-1, self.model.forward_features, nn.L1Loss()).to(self.device, dtype=torch.get_default_dtype())
+            self.ploss_model = PerceptualLoss(
+                self.model.num_layers - 1, self.model.forward_features, nn.L1Loss()
+            ).to(self.device, dtype=torch.get_default_dtype())
         if self.config["wandblogger"] and not self.conn.isdistributed:
             # track gradients
             wandb.watch(self.model)
@@ -295,8 +329,10 @@ class trainer:
                 raise FileExistsError(
                     f"Pretraindir is the same with outdir: {filepath}"
                 )
-            self.restore_checkpoint(load_best=False, filepath=self.config["pretraindir"], modelonly=True)
-            self.best_val_metric = float("inf") # reset the best metric
+            self.restore_checkpoint(
+                load_best=False, filepath=self.config["pretraindir"], modelonly=True
+            )
+            self.best_val_metric = float("inf")  # reset the best metric
         for epoch in range(self.current_epoch, self.config["parameters"]["epochs"]):
             if self.conn.isdistributed:
                 self.train_sampler.set_epoch(epoch)
@@ -333,6 +369,7 @@ class trainer:
                     "optimizer_state": self.optimizer.state_dict(),
                     "train_centers": self.train_dataloader.dataset.centers,
                     "train_scales": self.train_dataloader.dataset.scales,
+                    "train_nonzeromins": self.train_dataloader.dataset.nonzeromins,
                 }
                 self.save_checkpoint(
                     state, is_best, filepath=self.config["checkpoint_path"]
@@ -347,7 +384,9 @@ class trainer:
         if is_best:
             shutil.copy(modelfile, filepath + "/model_best.pth.tar")
 
-    def restore_checkpoint(self, load_best=True, filepath=".", filename="checkpoint", modelonly=False):
+    def restore_checkpoint(
+        self, load_best=True, filepath=".", filename="checkpoint", modelonly=False,
+    ):
         modelfile = filepath + (
             "/model_best.pth.tar" if load_best else "/" + filename + ".pth.tar"
         )
@@ -356,7 +395,7 @@ class trainer:
             self.best_val_metric = state["best_val_metric"]
             if ismain():
                 print(
-                    "Restoring checkpoint at Epoch %d with the metric %1.2e"
+                    "Restoring checkpoint at Epoch %d with the metric %1.2e (global)"
                     % (state["epoch"], self.best_val_metric)
                     + (" (best)" if load_best else "")
                 )
@@ -386,37 +425,60 @@ class trainer:
             input, target = input.to(self.device), target.to(self.device)
             self.optimizer.zero_grad()
             pred = []
-            for j in range(self.config["steps"]): # multistep rollout
-                output = self.model(input) # input [B T C H W]
+            for j in range(self.config["steps"]):  # multistep rollout
+                output = self.model(input)  # input [B T C H W]
                 if self.masks is not None:
-                    output = output * self.masks[:output.shape[-3]]
+                    output = output * self.masks[: output.shape[-3]]
+                if self.train_dataloader.dataset.nonzeromins is not None:  # denoising
+                    for k in range(output.shape[-3] - self.num_forcing):
+                        nzmin, center, scale = (
+                            self.train_dataloader.dataset.nonzeromins[k].to(
+                                self.device
+                            ),
+                            self.train_dataloader.dataset.centers[k].to(self.device),
+                            self.train_dataloader.dataset.scales[k].to(self.device),
+                        )
+                        if nzmin > 0:
+                            scaled_threshold = (nzmin - center) / scale
+                            kvar = output[..., k, :, :]
+                            kvar = torch.where(
+                                kvar < 0.5 * scaled_threshold, -center / scale, kvar
+                            )
+                            output[..., k, :, :] = kvar
                 pred.append(output)
-                input = torch.cat((input[:, 1:], input[:,0:1]), dim=1) # shift the input
-                input[:,-1,:output.shape[-3]-self.num_forcing] = output[:,0,:output.shape[-3]-self.num_forcing] # exclude forcing variable, which are assumed to be the last variables
+                input = torch.cat(
+                    (input[:, 1:], input[:, 0:1]), dim=1
+                )  # shift the input
+                input[:, -1, : output.shape[-3] - self.num_forcing] = output[
+                    :, 0, : output.shape[-3] - self.num_forcing
+                ]  # exclude forcing variable, which are assumed to be the last variables
                 if self.ploss_model is not None:
                     ploss = 0.0
-                    input_target = torch.cat((input[:, :-1], target[:, j:j+1]), dim=1)
-                    ploss = ploss + self.ploss_model(input, input_target) * self.config["perceptual_loss"]
+                    input_target = torch.cat(
+                        (input[:, :-1], target[:, j : j + 1]), dim=1
+                    )
+                    ploss = (
+                        ploss
+                        + self.ploss_model(input, input_target)
+                        * self.config["perceptual_loss"]
+                    )
             pred = torch.cat(pred, dim=1)
             if self.masks is not None:
-                target = target * self.masks[:target.shape[-3]]
+                target = target * self.masks[: target.shape[-3]]
             loss = self.criterion(pred, target)
-            # if self.dem_mask is not None:
-            #     # correct the loss, ignoring masked elements
-            #     loss = (
-            #         loss
-            #         * self.grid_size[0]
-            #         * self.grid_size[1]
-            #         / torch.sum(self.dem_mask)
-            #     )
             if loss.dim() != 0:
                 loss = torch.mean(loss, dim=(0, 1, 3, 4))  # loss per variable
                 if ismain() and (i == 0 or (i + 1) % self.print_rate == 0):
                     print(
-                        "        [%d, %5d] | train loss per variable:" % (epoch + 1, i + 1)+ "".join((" %1.2e " % x) for x in loss.detach().cpu().numpy())
+                        "        [%d, %5d] | train loss per variable:"
+                        % (epoch + 1, i + 1)
+                        + "".join((" %1.2e " % x) for x in loss.detach().cpu().numpy())
                     )
-                loss = torch.mean(loss[:-self.num_forcing]) # exclude forcing variables
-            if self.ploss_model is not None: loss = loss + ploss
+                loss = torch.mean(
+                    loss[: -self.num_forcing]
+                )  # exclude forcing variables
+            if self.ploss_model is not None:
+                loss = loss + ploss
             loss.backward()
             self.optimizer.step()
             tr_loss.append(loss.item())
@@ -436,7 +498,7 @@ class trainer:
         logs = {"loss": np.mean(tr_loss)}
         if ismain():
             print(
-                "    Train Epoch:    %5d | time: %8.3fs | avg loss: %1.2e"
+                "    [Main node] Train Epoch:    %5d | time: %8.3fs | avg loss: %1.2e"
                 % (
                     epoch + 1,
                     tr_time,
@@ -454,26 +516,50 @@ class trainer:
                 val_start = timeit.default_timer()
                 input, target = input.to(self.device), target.to(self.device)
                 pred = []
-                for j in range(self.config["steps"]): # multistep rollout
+                for j in range(self.config["steps"]):  # multistep rollout
                     output = self.model(input)
                     if self.masks is not None:
-                        output = output * self.masks[:output.shape[-3]]
+                        output = output * self.masks[: output.shape[-3]]
+                    if self.train_dataloader.dataset.nonzeromins is not None:  # denoising
+                        for k in range(output.shape[-3] - self.num_forcing):
+                            nzmin, center, scale = (
+                                self.val_dataloader.dataset.nonzeromins[k].to(self.device),
+                                self.val_dataloader.dataset.centers[k].to(self.device),
+                                self.val_dataloader.dataset.scales[k].to(self.device),
+                            )
+                            if nzmin > 0:
+                                scaled_threshold = (nzmin - center) / scale
+                                kvar = output[..., k, :, :]
+                                kvar = torch.where(
+                                    kvar < 0.5 * scaled_threshold, -center / scale, kvar
+                                )
+                                output[..., k, :, :] = kvar
                     pred.append(output)
-                    input = torch.cat((input[:, 1:], input[:,0:1]), dim=1) # shift the input
-                    input[:,-1,:output.shape[-3]-self.num_forcing] = output[:,0,:output.shape[-3]-self.num_forcing] # exclude forcing variable, which are assumed to be the last variables
+                    input = torch.cat(
+                        (input[:, 1:], input[:, 0:1]), dim=1
+                    )  # shift the input
+                    input[:, -1, : output.shape[-3] - self.num_forcing] = output[
+                        :, 0, : output.shape[-3] - self.num_forcing
+                    ]  # exclude forcing variable, which are assumed to be the last variables
                     if self.ploss_model is not None:
                         ploss = 0.0
-                        input_target = torch.cat((input[:, :-1], target[:, j:j+1]), dim=1)
-                        ploss = ploss + self.ploss_model(input, input_target) * self.config["perceptual_loss"]
+                        input_target = torch.cat(
+                            (input[:, :-1], target[:, j : j + 1]), dim=1
+                        )
+                        ploss = (
+                            ploss
+                            + self.ploss_model(input, input_target)
+                            * self.config["perceptual_loss"]
+                        )
                 pred = torch.cat(pred, dim=1)
                 if self.masks is not None:
-                    target = target * self.masks[:target.shape[-3]]
+                    target = target * self.masks[: target.shape[-3]]
                 # if self.dem_mask is not None:
                 #     output, target = output * self.dem_mask, target * self.dem_mask
                 loss = self.criterion(pred, target)
                 weighted_mse = self.weighted_mse(pred, target)
                 # if self.dem_mask is not None:
-                    # correct the loss and the weighted mse, ignoring maksed elements
+                # correct the loss and the weighted mse, ignoring maksed elements
                 #     loss = (
                 #         loss
                 #         * self.grid_size[0]
@@ -509,7 +595,7 @@ class trainer:
         logs = {"val_loss": np.mean(val_loss), "val_wmse": np.mean(val_wmse)}
         if ismain():
             print(
-                "    Validate Epoch: %5d | time: %8.3fs | avg loss: %1.2e | avg wmse: %1.2e"
+                "    [Main node] Validate Epoch: %5d | time: %8.3fs | avg loss: %1.2e | avg wmse: %1.2e"
                 % (epoch + 1, val_time, np.mean(val_loss), np.mean(val_wmse))
             )
         return val_time, logs
