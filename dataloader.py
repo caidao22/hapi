@@ -260,3 +260,22 @@ class ERA5Dataset(Dataset):
 
     def set_nonzeromins(self, nzmins):
         self.nonzeromins = nzmins.to("cpu")
+
+    def get_bydates(self, dates):
+        if self.dates is None:
+            raise ValueError("Dates information is not available in this dataset.")
+        if isinstance(dates, np.datetime64): # normalize
+            dates = [dates]
+        samples = []
+        for date in dates:
+            date = np.datetime64(date, 'ns')
+            indice = (self.dates == date).nonzero()[0]
+            if len(indice) == 0:
+                raise KeyError(f"No data found for date {date}")
+            elif len(indice) > 1:
+                raise KeyError(f"Multiple data found for date {date}")
+            samples.append(self.__getitem__(indice[0]))
+        # unpack list of tuples -> tuple of lists
+        components = list(zip(*samples))
+        # stack each component (assuming tensors of same shape)
+        return tuple(torch.stack(c) for c in components)
