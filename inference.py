@@ -5,6 +5,8 @@ import numpy as np
 import argparse
 from ruamel.yaml import YAML
 import os
+from distributed import DistributedSetup, ismain, all_gather_varlen
+import xarray as xr
 
 # from dataloader import get_dataloaders
 # from swin_transformer_v2 import SwinTransformerV2
@@ -14,7 +16,7 @@ from swin_transformer_v2 import SwinTransformerV2
 torch.backends.cudnn.allow_tf32 = False  # default is true
 torch.backends.cuda.matmul.allow_tf32 = True  # default is false
 torch.manual_seed(5)  # for reproducibility
-
+from train import trainer
 
 def copy_large(fv, k, mmap_file, shape, iterations=4):
     """Take multiple iterations to copy from a large array to a memmapped array to save memory consumption."""
@@ -29,14 +31,15 @@ def copy_large(fv, k, mmap_file, shape, iterations=4):
         data_array[k, ind[i] : ind[i + 1]] = fv[ind[i] : ind[i + 1]]
 
 
-class inference:
+class inference(trainer):
     def __init__(self, config, args, reuse_mmap=False, data_percentage_range=(90, 100)):
         """
         data_percentage_range: [0,100] corresponds to all the data; [0,50] the first half; [50, 100] the second half
         """
         self.config = config
         self.args = args
-        self.device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        self.conn = DistributedSetup()
+        self.device = self.conn.device
         load_variables = config["in_variables"]
         # load the data array from npy files
         fv = np.load(
@@ -109,8 +112,7 @@ class inference:
         else:
             self.history_size = 2
         _, self.test_dataloader, _, _ = get_dataloaders(
-            # config["batch_size"],
-            1,
+            config["batch_size"],
             data_array,
             in_channels=[*range(len(config["in_variables"]))],
             out_channels=[*range(len(config["out_variables"]))],
@@ -129,7 +131,11 @@ class inference:
         print("finished creating test dataset")
         if "loss_weights" in config:
             self.weight = torch.tensor(config["loss_weights"], device=self.device)
-            self.num_forcing = len(config["loss_weights"]) - np.nonzero(config["loss_weights"])[0][-1] - 1 # number of forcing variables at the end
+            self.num_forcing = (
+                len(config["loss_weights"])
+                - np.nonzero(config["loss_weights"])[0][-1]
+                - 1
+            )  # number of forcing variables at the end
         else:
             self.weight = torch.tensor(
                 [1] + [0] * (len(config["out_variables"]) - 1), device=self.device
@@ -144,129 +150,92 @@ class inference:
         if self.config["loss"] == "wmae":
             self.criterion = self.weighted_mae
         self.model = self.get_model()
-        self.restore_checkpoint(load_best=True, filepath=self.config["outdir"])
+        self.restore_checkpoint(load_best=True, filepath=self.config["outdir"], modelonly=True)
         print("finished loading checkpoint")
         self.model.eval()
 
-    def get_model(self):
-        print_model = True
-        if "embed_dim" in self.config["parameters"]:
-            embed_dim = self.config["parameters"]["embed_dim"]
-        else:
-            embed_dim = (
-                len(self.config["in_variables"])
-                * self.config["parameters"]["patch_size"] ** 2
-            )
-        if "use_checkpoint" in self.config["parameters"]:
-            use_checkpoint = self.config["parameters"]["use_checkpoint"]
-        else:
-            use_checkpoint = False
-        model = SwinTransformerV2(
-            img_size=self.grid_size,
-            in_chans=len(self.config["in_variables"]),
-            out_chans=len(self.config["out_variables"]),
-            history_size=self.history_size,
-            patch_size=self.config["parameters"]["patch_size"],
-            embed_dim=embed_dim,
-            window_size=self.config["parameters"]["window_size"],
-            patch_norm=False,
-            drop_path_rate=0.1,
-            ape=True,  # absolute position embedding
-            depths=tuple(map(int, self.config["parameters"]["depths"].split())),
-            num_heads=tuple(len(self.config["in_variables"]) * 2**i for i in range(4)),
-            use_checkpoint=use_checkpoint,
-        ).to(self.device, dtype=torch.get_default_dtype())
-        if print_model:
-            from torchinfo import summary
-
-            summary(
-                model,
-                (
-                    1,
-                    self.history_size,
-                    len(self.config["in_variables"]),
-                    self.grid_size[0],
-                    self.grid_size[1],
-                ),
-                device=self.device,
-            )
-        return model
-
-    def weighted_mse(self, output, target):
-        weight = self.weight[None, :, None, None]
-        wmse = (weight * (output - target) ** 2).mean()
-        return wmse
-
-    def weighted_mae(self, output, target):
-        weight = self.weight[None, :, None, None]
-        wmae = (weight * torch.abs(output - target)).mean()
-        return wmae
-
-    def restore_checkpoint(self, load_best=True, filepath=".", filename="checkpoint"):
-        modelfile = filepath + (
-            "/model_best.pth.tar" if load_best else "/" + filename + ".pth.tar"
-        )
-        state = torch.load(modelfile, map_location=self.device, weights_only=False)
-        self.current_epoch = state["epoch"]
-        if "best_val_metric" in state:
-            self.best_val_metric = state["best_val_metric"]
-            print(
-                "Restoring checkpoint at Epoch %d with the metric %1.2e"
-                % (self.current_epoch, self.best_val_metric)
-                + (" (best)" if load_best else "")
-            )
-        nn.modules.utils.consume_prefix_in_state_dict_if_present(
-            state["model_state"], "module."
-        )
-        self.model.load_state_dict(state["model_state"], strict=False)
-        if "train_centers" in state and "train_scales" in state:
-            self.test_dataloader.dataset.set_centers_scales(
-                state["train_centers"], state["train_scales"]
-            )
-
-    def predict(self, steps=1):
+    def predict(self):
         pred_time = 0
         pred_loss = []
+        idx_list = []
+        pred_list = []
+        target_list = []
         with torch.no_grad():
-            for i, (input, target, _) in enumerate(self.val_dataloader):
-                pred_start = timeit.default_timer()
-                input, target = input.to(self.device), target[
-                    : target.shape[0] // self.config["steps"]
-                ].to(self.device)
-                output = self.model(input)
-                if self.masks is not None:
-                    output, target = (
-                        output * self.masks[: output.shape[-3]],
-                        target * self.masks[: target.shape[-3]],
-                    )
-                loss = self.criterion(output, target)
-                pred_loss.append(loss.item())
-                pred_end = timeit.default_timer()
-                pred_time += pred_end - pred_start
-                if i == 0 or (i + 1) % self.print_rate == 0:
-                    if loss.dim() == 0:  # scalar
-                        print(
-                            "        Iter %5d | pred loss: %1.2e"
-                            % (
-                                i + 1,
-                                loss.item(),
+            pred_start = timeit.default_timer()
+            for i, (input, target, index) in enumerate(self.test_dataloader):
+                print(index)
+                input, target = input.to(self.device), target.to(self.device)
+                for j in range(self.config["steps"]):  # multistep rollout
+                    output = self.model(input)  # input [B T C H W]
+                    if self.masks is not None:
+                        output = output * self.masks[: output.shape[-3]]
+                    if (
+                        self.test_dataloader.dataset.nonzeromins is not None
+                    ):  # denoising
+                        for k in range(output.shape[-3] - self.num_forcing):
+                            nzmin, center, scale = (
+                                self.test_dataloader.dataset.nonzeromins[k].to(
+                                    self.device
+                                ),
+                                self.test_dataloader.dataset.centers[k].to(self.device),
+                                self.test_dataloader.dataset.scales[k].to(self.device),
                             )
-                        )
-                    else:
-                        loss = torch.mean(loss, dim=(0, 1, 3, 4))  # loss per variable
-                        print(
-                            "        Iter %5d | pred loss:" % (i + 1)
-                            + "".join((" %1.2e" % x) for x in loss.cpu().numpy())
-                        )
-        print(
-            "    Total time: %8.3fs | avg loss: %1.2e"
-            % (
-                pred_time,
-                np.mean(pred_loss),
-            )
-        )
-        return pred_time
-
+                            if nzmin > 0:
+                                scaled_threshold = (nzmin - center) / scale
+                                kvar = output[..., k, :, :]
+                                kvar = torch.where(
+                                    kvar < 0.5 * scaled_threshold, -center / scale, kvar
+                                )
+                                output[..., k, :, :] = kvar
+                    input = torch.cat(
+                        (input[:, 1:], input[:, 0:1]), dim=1
+                    )  # shift the input
+                    input[:, -1, : output.shape[-3] - self.num_forcing] = output[
+                        :, 0, : output.shape[-3] - self.num_forcing
+                    ]  # exclude forcing variable, which are assumed to be the last variables
+                pred_list.append(output[:, -1, 0, :, :])  # get only the last one
+                target_list.append(target[:, -1, 0, :, :])
+                idx_list.append(index[:, -1])  # get only the last one
+            pred_end = timeit.default_timer()
+            idx = torch.cat(idx_list, dim=0)
+            pred = torch.cat(pred_list, dim=0)
+            target = torch.cat(target_list, dim=0)
+            if self.conn.isdistributed:
+                idx_all = all_gather_varlen(idx, device=self.device)
+                pred_all = all_gather_varlen(pred, device=self.device)
+                target_all = all_gather_varlen(target, device=self.device)
+                idx = torch.cat(idx_all)
+                pred = torch.cat(pred_all)
+            if ismain():
+                idx_sorted, order = torch.sort(idx)
+                pred_sorted = pred[order]
+                target_sorted = target[order]
+                dates = self.test_dataloader.dataset.dates[idx_sorted]
+                print("Time elapsed: %8.3f sec" % (pred_end - pred_start))
+                lon = np.arange(-125, -67.4, 0.1)
+                lat = np.arange(50, 24.4, -0.1)
+                data_array = xr.DataArray(
+                    pred_sorted.cpu().numpy(),
+                    dims=("TIME", "LAT", "LON"),
+                    coords={
+                        "TIME": dates,
+                        "LAT": lat,
+                        "LON": lon,
+                    },
+                    name="river_discharge",
+                )
+                data_array.to_netcdf("river_discharge_pred.nc")
+                data_array = xr.DataArray(
+                    target_sorted.cpu().numpy(),
+                    dims=("TIME", "LAT", "LON"),
+                    coords={
+                        "TIME": dates,
+                        "LAT": lat,
+                        "LON": lon,
+                    },
+                    name="river_discharge",
+                )
+                data_array.to_netcdf("river_discharge_target.nc")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

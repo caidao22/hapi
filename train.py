@@ -410,12 +410,25 @@ class trainer:
             self.optimizer.load_state_dict(state["optimizer_state"])
             self.current_epoch = state["epoch"]
         if "train_centers" in state and "train_scales" in state:
-            self.train_dataloader.dataset.set_centers_scales(
+            if (hasattr(self, "train_dataloader")):
+                self.train_dataloader.dataset.set_centers_scales(
                 state["train_centers"], state["train_scales"]
             )
-            self.val_dataloader.dataset.set_centers_scales(
+            if (hasattr(self, "val_dataloader")):
+                self.val_dataloader.dataset.set_centers_scales(
                 state["train_centers"], state["train_scales"]
             )
+            if (hasattr(self, "test_dataloader")):
+                self.test_dataloader.dataset.set_centers_scales(
+                state["train_centers"], state["train_scales"]
+            )
+        if "train_nonzeromins" in state:
+            if (hasattr(self, "train_dataloader")):
+                self.train_dataloader.dataset.set_nonzeromins(state["train_nonzeromins"])
+            if (hasattr(self, "val_dataloader")):
+                self.val_dataloader.dataset.set_nonzeromins(state["train_nonzeromins"])
+            if (hasattr(self, "test_dataloader")):
+                self.test_dataloader.dataset.set_nonzeromins(state["train_nonzeromins"])
 
     def train_one_epoch(self, epoch):
         tr_time = 0

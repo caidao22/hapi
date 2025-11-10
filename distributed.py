@@ -84,3 +84,32 @@ def barrier(device_ids=None):
         dist.barrier(device_ids=device_ids)
     except:
         pass
+
+def all_gather_varlen(s, device):
+    s_tensor = torch.as_tensor(s, device=device)
+    # tensor shape: [N_local, ...]
+    assert s_tensor.dim() >= 1
+    world_size = dist.get_world_size()
+
+    # 1) Collect local lengths
+    n_local = torch.tensor([s_tensor.size(0)], device=device, dtype=torch.int64)
+    n_list = [torch.zeros_like(n_local) for _ in range(world_size)]
+    dist.all_gather(n_list, n_local)
+    lengths = [int(n.item()) for n in n_list]
+    max_n = max(lengths)
+
+    # 2) Pad to max_n along dim 0
+    if s.size(0) < max_n:
+        pad_shape = (max_n, *s_tensor.shape[1:])
+        padded = torch.zeros(pad_shape, dtype=s_tensor.dtype, device=device)
+        padded[:s_tensor.size(0)] = s_tensor
+    else:
+        padded = s_tensor
+
+    # 3) Gather padded tensors
+    gather_list = [torch.empty_like(padded) for _ in range(world_size)]
+    dist.all_gather(gather_list, padded)
+
+    # 4) Trim padding per rank and return list of pieces
+    s_all = [g[:lengths[i]] for i, g in enumerate(gather_list)]
+    return s_all  # list of tensors, one per rank
