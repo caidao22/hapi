@@ -18,6 +18,7 @@ torch.backends.cuda.matmul.allow_tf32 = True  # default is false
 torch.manual_seed(5)  # for reproducibility
 from train import trainer
 
+
 def copy_large(fv, k, mmap_file, shape, iterations=4):
     """Take multiple iterations to copy from a large array to a memmapped array to save memory consumption."""
     ind = np.round(np.linspace(0, fv.shape[0], iterations + 1)).astype(int)
@@ -128,7 +129,12 @@ class inference(trainer):
             ],  # 3 corresponds to 6hr interval for 2-hourly data; 1 corresponds to 24hr interval for daily data
             dates=date,
         )
-        print("finished creating test dataset")
+        print(
+            "finished creating test dataset for the time from",
+            self.test_dataloader.dataset.dates[0].astype("datetime64[h]"),
+            "to ",
+            self.test_dataloader.dataset.dates[-1].astype("datetime64[h]"),
+        )
         if "loss_weights" in config:
             self.weight = torch.tensor(config["loss_weights"], device=self.device)
             self.num_forcing = (
@@ -150,7 +156,9 @@ class inference(trainer):
         if self.config["loss"] == "wmae":
             self.criterion = self.weighted_mae
         self.model = self.get_model()
-        self.restore_checkpoint(load_best=True, filepath=self.config["outdir"], modelonly=True)
+        self.restore_checkpoint(
+            load_best=True, filepath=self.config["outdir"], modelonly=True
+        )
         print("finished loading checkpoint")
         self.model.eval()
 
@@ -236,6 +244,7 @@ class inference(trainer):
                     name="river_discharge",
                 )
                 data_array.to_netcdf("river_discharge_target.nc")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
