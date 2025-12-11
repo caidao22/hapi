@@ -1,0 +1,38 @@
+  group: multivar_5km_24hr_dt1_lcrc_dec05
+  steps: 1
+  step_interval_tag: 24hr
+  batch_size: 8
+  in_variables: ['river_discharge_in_the_last_24_hours', 'runoff_water_equivalent', 'snow_depth_water_equivalent', 'soil_wetness_index', 'runoff', 'total_precipitation', 'total_evaporation', 'volumetric_soil_water_layer_1', 'surface_solar_radiation_downwards', '2m_temperature', 'dem', 'uparea']
+  out_variables: ['river_discharge_in_the_last_24_hours', 'runoff_water_equivalent', 'snow_depth_water_equivalent', 'soil_wetness_index', 'runoff', 'total_precipitation', 'total_evaporation', 'volumetric_soil_water_layer_1', 'surface_solar_radiation_downwards', '2m_temperature', 'dem', 'uparea']
+  inputdir: /lcrc/project/generative_hydrology/hongzh/5km
+  years: '2005-2024'
+  outdir: ./multivar_5km_24hr_dt1_lcrc_dec05
+  hot_start: false
+  fine_tune: false
+  wandblogger: false
+  no_validation: false
+  loss: wmae # l1 or wmse or wmae or l1_per_var
+  #### Optional ####
+  mmapdir: /scratch
+  loss_weights: [1.0, 0.14, 50, 0.06, 0.17, 0.14, 250, 0.04, 0.04, 0.04, 0, 0]
+  custom_norm: ['log1p', 'std', 'minmax', 'std', 'std', 'std', 'minmax', 'std', 'std', 'std', 'std', 'std']
+  history_size: 2
+  #### Model parameters ####
+  parameters:
+    model: swinv2 # swinv2 or swinrope. swinv2 uses ape. swinrope uses rope 
+    patch_size: 2
+    window_size: 8
+    depths: '2 2 12'
+    epochs: 18000
+    warmup_epochs: 2
+    weight_decay: 1e-8 # unused
+    base_lr: 5e-05
+    warmup_lr: 2e-08
+    min_lr: 2e-07
+    lr_scheduler_name: cosine
+    lr_scheduler_epochs_per_cycle: 25
+    lr_scheduler_decay_epochs: 25 # only for step lr
+    lr_scheduler_decay_rate: 0.1 # only for step lr
+    lr_scheduler_multisteps: []
+    lr_scheduler_warmup_prefix: true
+    use_checkpoint: true

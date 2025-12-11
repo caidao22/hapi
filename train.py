@@ -42,53 +42,55 @@ class trainer:
         self.conn = DistributedSetup()
         self.device = self.conn.device
         load_variables = config["in_variables"]
-        # load the data array from npy files
         fv = np.load(
             f"{config['inputdir']}/{load_variables[0]}_{config['step_interval_tag']}_{config['years']}.npy",
             mmap_mode="r",
-        )  # read shape without loading the file
-        self.grid_size = (fv.shape[-2], fv.shape[-1])
-        if "mmap_file" in config and config["mmap_file"]:
+        )
+        # read shape without loading the file
+        fvshape = fv.shape
+        self.grid_size = (fvshape[-2], fvshape[-1])
+        if "mmapdir" in config and config["mmapdir"]:
+            if ismain():
+                tr_start = timeit.default_timer()
             # when using mmap, only one process from each node needs to write into the file
             if islocalmain():
-                if os.path.exists(config["mmap_file"]):
-                    print("removing ", config["mmap_file"])
-                    os.remove(config["mmap_file"])
-                data_array = np.memmap(
-                    config["mmap_file"],
-                    dtype=np.float32,
-                    mode="w+",
-                    shape=(len(load_variables), *fv.shape),
-                )
-        else:
-            data_array = np.empty([len(load_variables), *fv.shape], dtype=np.float32)
-        for k in range(len(load_variables)):
-            fv = np.load(
-                f"{config['inputdir']}/{load_variables[k]}_{config['step_interval_tag']}_{config['years']}.npy"
-            )
-            if "mmap_file" in config and config["mmap_file"]:
-                # when using mmap, only one process from each node needs to write into the file
-                if islocalmain():
-                    data_array[k, :] = fv[:]
-            else:
-                data_array[k, :] = fv[:]
-        if "mmap_file" in config and config["mmap_file"]:
-            if islocalmain():
-                data_array.flush()
+                for var in load_variables:
+                    src_file = f"{config['inputdir']}/{var}_{config['step_interval_tag']}_{config['years']}.npy"
+                    dst_file = f"{config['mmapdir']}/{var}_{config['step_interval_tag']}_{config['years']}.npy"
+                    if not os.path.exists(dst_file):
+                        shutil.copy(src_file, dst_file)
+                    else:
+                        src_size = os.path.getsize(src_file)
+                        dst_size = os.path.getsize(dst_file)
+                        if dst_size != src_size:
+                            shutil.copy(src_file, dst_file)
             dummy = all_reduce_scalar(
                 0, self.device
             )  # barrier() does not work as expected, using all_reduce as a workaround
             barrier(self.device)
-            data_array = np.memmap(
-                config["mmap_file"],
-                dtype=np.float32,
-                mode="r",
-                shape=(len(load_variables), *fv.shape),
-            )
+            if ismain():
+                elapsed = timeit.default_timer() - tr_start
+                print(
+                    f"Prepraring memory-mapped data files takes {elapsed:.3f}s. This may be slow if the files do not exist in {config['mmapdir']}."
+                )
+            data_array = []
+            for var in load_variables:
+                onevar = np.load(
+                    f"{config['mmapdir']}/{var}_{config['step_interval_tag']}_{config['years']}.npy",
+                    mmap_mode="r",
+                )
+                data_array.append(onevar)
+        else:
+            data_array = np.empty([len(load_variables), *fvshape], dtype=np.float32)
+            for k, var in enumerate(load_variables):
+                fv = np.load(
+                    f"{config['inputdir']}/{var}_{config['step_interval_tag']}_{config['years']}.npy"
+                )
+                data_array[k, :] = fv[:]
         # set up mask on every process
-        masks = np.empty([len(load_variables), fv.shape[-2], fv.shape[-1]], dtype=bool)
+        masks = np.empty([len(load_variables), fvshape[-2], fvshape[-1]], dtype=bool)
         for k in range(len(load_variables)):
-            masks[k] = np.all(data_array[k, :] == 0, axis=0)
+            masks[k] = np.all(data_array[k][:] == 0, axis=0)
         masks = np.invert(masks)
         self.masks = torch.from_numpy(masks).to(device=self.device)
         # self.dem_mask = None
@@ -105,6 +107,8 @@ class trainer:
             self.history_size = config["history_size"]
         else:
             self.history_size = 2
+        if ismain():
+            tr_start = timeit.default_timer()
         (
             self.train_dataloader,
             self.val_dataloader,
@@ -124,18 +128,20 @@ class trainer:
             history_size=self.history_size,
             masks=self.masks.to("cpu"),
         )
-        if print_summary and ismain():
-            print("========================================================")
-            print("Variable          Center        Scale        Nonzeromins")
-            print("========================================================")
-            ds = self.train_dataloader.dataset
-            for i, var in enumerate(config["in_variables"]):
-                print(
-                    "%-16.16s    %10.3e    %10.3e    %10.3e"
-                    % (var, ds.centers[i], ds.scales[i], ds.nonzeromins[i])
-                )
-            print("========================================================")
-
+        if ismain():
+            elapsed = timeit.default_timer() - tr_start
+            print(f"Creating dataloaders takes {elapsed:.3f}s.")
+            if print_summary:
+                print("===========================================================")
+                print("Variable             Center        Scale        Nonzeromins")
+                print("===========================================================")
+                ds = self.train_dataloader.dataset
+                for i, var in enumerate(config["in_variables"]):
+                    print(
+                        "%-16.16s    %10.3e    %10.3e    %10.3e"
+                        % (var, ds.centers[i], ds.scales[i], ds.nonzeromins[i])
+                    )
+                print("===========================================================")
         self.print_rate = max(
             1, len(self.train_dataloader) // 4
         )  # frequency of printing the details
@@ -234,7 +240,8 @@ class trainer:
             )
         if print_summary and ismain():
             from torchinfo import summary
-
+   
+            tr_start = timeit.default_timer()
             summary(
                 model,
                 (
@@ -246,6 +253,8 @@ class trainer:
                 ),
                 device=self.device,
             )
+            elapsed = timeit.default_timer() - tr_start
+            print(f"Printing model summary takes {elapsed:.3f}s")
         return model
 
     def weighted_mse(self, output, target):
@@ -385,7 +394,11 @@ class trainer:
             shutil.copy(modelfile, filepath + "/model_best.pth.tar")
 
     def restore_checkpoint(
-        self, load_best=True, filepath=".", filename="checkpoint", modelonly=False,
+        self,
+        load_best=True,
+        filepath=".",
+        filename="checkpoint",
+        modelonly=False,
     ):
         modelfile = filepath + (
             "/model_best.pth.tar" if load_best else "/" + filename + ".pth.tar"
@@ -410,24 +423,26 @@ class trainer:
             self.optimizer.load_state_dict(state["optimizer_state"])
             self.current_epoch = state["epoch"]
         if "train_centers" in state and "train_scales" in state:
-            if (hasattr(self, "train_dataloader")):
+            if hasattr(self, "train_dataloader"):
                 self.train_dataloader.dataset.set_centers_scales(
-                state["train_centers"], state["train_scales"]
-            )
-            if (hasattr(self, "val_dataloader")):
+                    state["train_centers"], state["train_scales"]
+                )
+            if hasattr(self, "val_dataloader"):
                 self.val_dataloader.dataset.set_centers_scales(
-                state["train_centers"], state["train_scales"]
-            )
-            if (hasattr(self, "test_dataloader")):
+                    state["train_centers"], state["train_scales"]
+                )
+            if hasattr(self, "test_dataloader"):
                 self.test_dataloader.dataset.set_centers_scales(
-                state["train_centers"], state["train_scales"]
-            )
+                    state["train_centers"], state["train_scales"]
+                )
         if "train_nonzeromins" in state:
-            if (hasattr(self, "train_dataloader")):
-                self.train_dataloader.dataset.set_nonzeromins(state["train_nonzeromins"])
-            if (hasattr(self, "val_dataloader")):
+            if hasattr(self, "train_dataloader"):
+                self.train_dataloader.dataset.set_nonzeromins(
+                    state["train_nonzeromins"]
+                )
+            if hasattr(self, "val_dataloader"):
                 self.val_dataloader.dataset.set_nonzeromins(state["train_nonzeromins"])
-            if (hasattr(self, "test_dataloader")):
+            if hasattr(self, "test_dataloader"):
                 self.test_dataloader.dataset.set_nonzeromins(state["train_nonzeromins"])
 
     def train_one_epoch(self, epoch):
@@ -442,7 +457,8 @@ class trainer:
                 output = self.model(input)  # input [B T C H W]
                 if self.masks is not None:
                     output = output * self.masks[: output.shape[-3]]
-                if self.train_dataloader.dataset.nonzeromins is not None:  # denoising
+                if self.train_dataloader.dataset.nonzeromins is not None:
+                    # denoising
                     for k in range(output.shape[-3] - self.num_forcing):
                         nzmin, center, scale = (
                             self.train_dataloader.dataset.nonzeromins[k].to(
@@ -533,10 +549,13 @@ class trainer:
                     output = self.model(input)
                     if self.masks is not None:
                         output = output * self.masks[: output.shape[-3]]
-                    if self.train_dataloader.dataset.nonzeromins is not None:  # denoising
+                    if self.train_dataloader.dataset.nonzeromins is not None:
+                        # denoising
                         for k in range(output.shape[-3] - self.num_forcing):
                             nzmin, center, scale = (
-                                self.val_dataloader.dataset.nonzeromins[k].to(self.device),
+                                self.val_dataloader.dataset.nonzeromins[k].to(
+                                    self.device
+                                ),
                                 self.val_dataloader.dataset.centers[k].to(self.device),
                                 self.val_dataloader.dataset.scales[k].to(self.device),
                             )
