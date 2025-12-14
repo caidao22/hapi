@@ -255,7 +255,7 @@ def load_severity_thresholds(inputdir):
 
     return_levels = [1.5, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0]
     INPUT_FILES = [
-        f"{inputdir}/flood_threshold_glofas_v4_rl_{rl:.1f}_regridded.nc"
+        f"{inputdir}/flood_threshold_glofas_v4_rl_{rl:.1f}.nc"
         for rl in return_levels
     ]
     datasets = []

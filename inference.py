@@ -2,38 +2,24 @@ import torch
 import torch.nn as nn
 import timeit
 import numpy as np
+import shutil
 import argparse
 from ruamel.yaml import YAML
 import os
-from distributed import DistributedSetup, ismain, all_gather_varlen
+from distributed import DistributedSetup, ismain, islocalmain, barrier, all_reduce_scalar, all_gather_varlen
 import xarray as xr
 
 # from dataloader import get_dataloaders
 # from swin_transformer_v2 import SwinTransformerV2
 from dataloader import get_dataloaders
-from swin_transformer_v2 import SwinTransformerV2
+from models.swin_transformer_v2 import SwinTransformerV2
 
-torch.backends.cudnn.allow_tf32 = False  # default is true
-torch.backends.cuda.matmul.allow_tf32 = True  # default is false
-torch.manual_seed(5)  # for reproducibility
+torch.manual_seed(10)  # for reproducibility
 from train import trainer
 
 
-def copy_large(fv, k, mmap_file, shape, iterations=4):
-    """Take multiple iterations to copy from a large array to a memmapped array to save memory consumption."""
-    ind = np.round(np.linspace(0, fv.shape[0], iterations + 1)).astype(int)
-    for i in range(iterations):
-        data_array = np.memmap(
-            mmap_file,
-            dtype=np.float32,
-            mode="r+",
-            shape=shape,
-        )
-        data_array[k, ind[i] : ind[i + 1]] = fv[ind[i] : ind[i + 1]]
-
-
 class inference(trainer):
-    def __init__(self, config, args, reuse_mmap=False, data_percentage_range=(90, 100)):
+    def __init__(self, config, args, data_percentage_range=(90, 100)):
         """
         data_percentage_range: [0,100] corresponds to all the data; [0,50] the first half; [50, 100] the second half
         """
@@ -46,44 +32,49 @@ class inference(trainer):
         fv = np.load(
             f"{config['inputdir']}/{load_variables[0]}_{config['step_interval_tag']}_{config['years']}.npy",
             mmap_mode="r",
-        )  # read shape without loading the file
-        start_idx, end_idx = [fv.shape[0] * i // 100 for i in data_percentage_range]
-        fv = fv[start_idx:end_idx]
-        self.grid_size = (fv.shape[-2], fv.shape[-1])
-        if "mmap_file" in config and config["mmap_file"]:
-            if not reuse_mmap:
-                if os.path.exists(config["mmap_file"]):
-                    print("removing old mmap")
-                    os.remove(config["mmap_file"])
-                data_array = np.memmap(
-                    config["mmap_file"],
-                    dtype=np.float32,
-                    mode="w+",
-                    shape=(len(load_variables), *fv.shape),
+        )
+        # read shape without loading the file
+        fvshape = list(fv.shape)
+        self.grid_size = (fvshape[-2], fvshape[-1])
+        start_idx, end_idx = [fvshape[0] * i // 100 for i in data_percentage_range]
+        fvshape[0] = end_idx - start_idx
+        if "mmapdir" in config and os.path.isdir(config["mmapdir"]):
+            # when using mmap, only one process from each node needs to write into the file
+            if islocalmain():
+                for var in load_variables:
+                    src_file = f"{config['inputdir']}/{var}_{config['step_interval_tag']}_{config['years']}.npy"
+                    dst_file = f"{config['mmapdir']}/{var}_{config['step_interval_tag']}_{config['years']}.npy"
+                    if not os.path.exists(dst_file):
+                        shutil.copy(src_file, dst_file)
+                    else:
+                        src_size = os.path.getsize(src_file)
+                        dst_size = os.path.getsize(dst_file)
+                        if dst_size != src_size:
+                            shutil.copy(src_file, dst_file)
+            dummy = all_reduce_scalar(
+                0, self.device
+            )  # barrier() does not work as expected, using all_reduce as a workaround
+            barrier(self.device)
+            data_array = []
+            for var in load_variables:
+                onevar = np.load(
+                    f"{config['mmapdir']}/{var}_{config['step_interval_tag']}_{config['years']}.npy",
+                    mmap_mode="r",
                 )
+                data_array.append(onevar[start_idx:end_idx])
         else:
-            data_array = np.empty([len(load_variables), *fv.shape], dtype=np.float32)
-        if "mmap_file" in config and config["mmap_file"] and reuse_mmap:
-            pass
-        else:
-            for k in range(len(load_variables)):
+            data_array = np.empty([len(load_variables), *fvshape], dtype=np.float32)
+            for k, var in enumerate(load_variables):
                 fv = np.load(
-                    f"{config['inputdir']}/{load_variables[k]}_{config['step_interval_tag']}_{config['years']}.npy"
+                    f"{config['inputdir']}/{var}_{config['step_interval_tag']}_{config['years']}.npy",
+                    mmap_mode="r",
                 )
                 fv = fv[start_idx:end_idx]
-                print("done loading", load_variables[k])
                 data_array[k, :] = fv[:]
-                # copy_large(fv, k, config["mmap_file"], (len(load_variables), *fv.shape))
-        if "mmap_file" in config and config["mmap_file"]:
-            data_array = np.memmap(
-                config["mmap_file"],
-                dtype=np.float32,
-                mode="r",
-                shape=(len(load_variables), *fv.shape),
-            )
-        masks = np.empty([len(load_variables), fv.shape[-2], fv.shape[-1]], dtype=bool)
+                print("done loading", load_variables[k])
+        masks = np.empty([len(load_variables), fvshape[-2], fvshape[-1]], dtype=bool)
         for k in range(len(load_variables)):
-            masks[k] = np.all(data_array[k, :] == 0, axis=0)
+            masks[k] = np.all(data_array[k][:] == 0, axis=0)
         masks = np.invert(masks)
         self.masks = torch.from_numpy(masks).to(device=self.device)
         # add meta data
@@ -128,6 +119,7 @@ class inference(trainer):
                 "inference_dt"
             ],  # 3 corresponds to 6hr interval for 2-hourly data; 1 corresponds to 24hr interval for daily data
             dates=date,
+            compute_stats=False,
         )
         print(
             "finished creating test dataset for the time from",
@@ -147,6 +139,12 @@ class inference(trainer):
                 [1] + [0] * (len(config["out_variables"]) - 1), device=self.device
             )
             self.num_forcing = len(config["out_variables"]) - 1
+        self.loss_step_decay = None
+        if "loss_step_decay" in config:
+            self.loss_step_decay = torch.tensor(
+                [config["loss_step_decay"] ** i for i in range(config["steps"])],
+                device=self.device,
+            )
         if self.config["loss"] == "l1_per_var":
             self.criterion = nn.L1Loss(reduction="none")
         if self.config["loss"] == "l1":

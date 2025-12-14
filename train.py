@@ -26,8 +26,8 @@ from distributed import (
 
 from torch.nn.modules.utils import consume_prefix_in_state_dict_if_present
 
-from swin_transformer_rope import RoPESwinTransformer
-from swin_transformer_v2 import SwinTransformerV2, PerceptualLoss
+from models.swin_transformer_rope import RoPESwinTransformer
+from models.swin_transformer_v2 import SwinTransformerV2, PerceptualLoss
 
 torch.backends.cudnn.allow_tf32 = False  # default is true
 torch.backends.cuda.matmul.allow_tf32 = True  # default is false
