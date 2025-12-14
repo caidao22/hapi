@@ -20,6 +20,7 @@ def get_dataloaders(
     dt=1,  # stride for generating data, e.g. dt=2 for hourly data means the data interval is 2 hours, by default we do one step ahead
     dates=None,
     masks=None,
+    compute_stats=True,
 ):
     is_multi = isinstance(data_array, (list, tuple))
     if not is_multi:
@@ -34,7 +35,6 @@ def get_dataloaders(
             dt=dt,
             history_size=history_size,
             future_size=steps,
-            normalize=False,
             dates=(
                 dates[: int(dates.shape[0] * split[0])] if dates is not None else None
             ),
@@ -49,7 +49,6 @@ def get_dataloaders(
             dt=dt,
             history_size=history_size,
             future_size=steps,
-            normalize=False,
             dates=(
                 dates[: int(dates.shape[0] * split[0])] if dates is not None else None
             ),
@@ -65,71 +64,6 @@ def get_dataloaders(
         sampler=train_sampler,
         pin_memory=torch.cuda.is_available(),
     )
-    # Compute centers and scales on CPU
-    with torch.no_grad():
-        means = torch.zeros(len(in_channels))
-        mins = torch.full((len(in_channels),), torch.finfo(means.dtype).max)
-        maxs = torch.full((len(in_channels),), torch.finfo(means.dtype).min)
-        nzmins = torch.full((len(in_channels),), torch.finfo(means.dtype).max)
-        masks = masks
-        nzs = masks.sum((1, 2))
-        flattened_mask = masks.view(masks.shape[0], -1)
-        for batch_in, _, idx in train_dataloader:  # batch_in: B T C H W
-            img = batch_in[:, 0]  # B C H W
-            img = img.view(img.shape[0], img.shape[1], -1)
-            img_nz = torch.where(img == 0, torch.inf, img)
-            if masks is None:
-                means = means + img.mean(2).sum(0)
-            else:
-                means = means + torch.sum(img.sum(-1) / nzs, 0)
-            mins = torch.min(mins, img.amin(dim=(0, 2)))
-            maxs = torch.max(maxs, img.amax(dim=(0, 2)))
-            nzmins = torch.min(nzmins, img_nz.amin(dim=(0, 2)))
-        if distributed:
-            means = torch.tensor(all_reduce_list(means, device=device))
-            mins = torch.tensor(
-                all_reduce_list(mins, device=device, op=dist.ReduceOp.MIN)
-            )
-            maxs = torch.tensor(
-                all_reduce_list(maxs, device=device, op=dist.ReduceOp.MAX)
-            )
-            nzmins = torch.tensor(
-                all_reduce_list(nzmins, device=device, op=dist.ReduceOp.MIN)
-            )
-        means = means / len(train_dataloader.dataset)
-        stds = torch.zeros(len(in_channels))
-        for batch_in, _, _ in train_dataloader:
-            img = batch_in[:, 0]
-            img = img.view(img.shape[0], img.shape[1], -1)
-            if masks is not None:
-                stds = stds + torch.sum(
-                    torch.sum(
-                        torch.pow(img - means.unsqueeze(1), 2) * flattened_mask, -1
-                    )
-                    / flattened_mask.sum(-1),
-                    0,
-                )
-            else:
-                stds = (
-                    stds
-                    + torch.sum(torch.pow(img - means.unsqueeze(1), 2), [0, 2])
-                    / img.shape[-1]
-                )  # try to avoid overflow
-        if distributed:
-            stds = torch.tensor(all_reduce_list(stds, device=device))
-    stds = torch.sqrt(stds / len(train_dataloader.dataset))
-    centers = means
-    scales = stds
-    if custom_norm:  # not empty
-        for i in in_channels:
-            if custom_norm[i] == "minmax":
-                centers[i] = mins[i]
-                scales[i] = maxs[i]
-            if custom_norm[i] == "na":
-                centers[i] = 0
-                scales[i] = 1
-    train_ds.set_centers_scales(centers, scales)  # set normalize flag to true
-    train_ds.set_nonzeromins(nzmins)  # set bounds
     if split[1] > 0:
         if is_multi:
             val_ds = MultiERA5Dataset(
@@ -148,10 +82,6 @@ def get_dataloaders(
                 dt=dt,
                 history_size=history_size,
                 future_size=steps,
-                normalize=True,
-                data_centers=centers,
-                data_scales=scales,
-                data_nonzeromins=nzmins,
                 dates=(
                     dates[
                         int(dates.shape[0] * split[0]) : int(
@@ -176,10 +106,6 @@ def get_dataloaders(
                 dt=dt,
                 history_size=history_size,
                 future_size=steps,
-                normalize=True,
-                data_centers=centers,
-                data_scales=scales,
-                data_nonzeromins=nzmins,
                 dates=(
                     dates[
                         int(dates.shape[0] * split[0]) : int(
@@ -206,7 +132,89 @@ def get_dataloaders(
     else:
         val_sampler = None
         val_dataloader = None
+    if compute_stats:
+        # Compute centers and scales on CPU
+        means, stds, mins, maxs, nzmins = compute_dataloader_stats(
+            train_dataloader,
+            in_channels,
+            distributed=distributed,
+            device=device,
+            masks=masks,
+        )
+        centers = means
+        scales = stds
+        if custom_norm:  # not empty
+            for i in in_channels:
+                if custom_norm[i] == "minmax":
+                    centers[i] = mins[i]
+                    scales[i] = maxs[i]
+                if custom_norm[i] == "na":
+                    centers[i] = 0
+                    scales[i] = 1
+        train_ds.set_centers_scales(centers, scales)  # set normalize flag to true
+        train_ds.set_nonzeromins(nzmins)  # set bounds
+        val_ds.set_centers_scales(centers, scales)  # set normalize flag to true
+        val_ds.set_nonzeromins(nzmins)  # set bounds
     return train_dataloader, val_dataloader, train_sampler, val_sampler
+
+
+def compute_dataloader_stats(
+    dloader, in_channels, distributed=None, device=None, masks=None
+):
+    means = torch.zeros(len(in_channels))
+    mins = torch.full((len(in_channels),), torch.finfo(means.dtype).max)
+    maxs = torch.full((len(in_channels),), torch.finfo(means.dtype).min)
+    nzmins = torch.full((len(in_channels),), torch.finfo(means.dtype).max)
+    if masks is not None:
+        nzs = masks.sum((1, 2))
+    flattened_mask = masks.view(masks.shape[0], -1)
+    with torch.no_grad():
+        for (
+            batch_in,
+            _,
+            _,
+        ) in dloader:  # batch_in: B T C H W
+            img = batch_in[:, 0]  # B C H W
+            img = img.view(img.shape[0], img.shape[1], -1)
+            img_nz = torch.where(img == 0, torch.inf, img)
+            if masks is None:
+                means = means + img.mean(2).sum(0)
+            else:
+                means = means + torch.sum(img.sum(-1) / nzs, 0)
+            mins = torch.min(mins, img.amin(dim=(0, 2)))
+            maxs = torch.max(maxs, img.amax(dim=(0, 2)))
+            nzmins = torch.min(nzmins, img_nz.amin(dim=(0, 2)))
+    if distributed:
+        means = torch.tensor(all_reduce_list(means, device=device))
+        mins = torch.tensor(all_reduce_list(mins, device=device, op=dist.ReduceOp.MIN))
+        maxs = torch.tensor(all_reduce_list(maxs, device=device, op=dist.ReduceOp.MAX))
+        nzmins = torch.tensor(
+            all_reduce_list(nzmins, device=device, op=dist.ReduceOp.MIN)
+        )
+    means = means / len(dloader.dataset)
+    stds = torch.zeros(len(in_channels))
+    with torch.no_grad():
+        for batch_in, _, _ in dloader:
+            img = batch_in[:, 0]
+            img = img.view(img.shape[0], img.shape[1], -1)
+            if masks is not None:
+                stds = stds + torch.sum(
+                    torch.sum(
+                        torch.pow(img - means.unsqueeze(1), 2) * flattened_mask, -1
+                    )
+                    / flattened_mask.sum(-1),
+                    0,
+                )
+            else:
+                stds = (
+                    stds
+                    + torch.sum(torch.pow(img - means.unsqueeze(1), 2), [0, 2])
+                    / img.shape[-1]
+                )  # try to avoid overflow
+        if distributed:
+            stds = torch.tensor(all_reduce_list(stds, device=device))
+    stds = torch.sqrt(stds / len(dloader.dataset))
+    return means, stds, mins, maxs, nzmins
 
 
 class ERA5Dataset(Dataset):
@@ -222,9 +230,6 @@ class ERA5Dataset(Dataset):
         history_size=2,  # number of steps (past+current) in input
         future_size=1,  # number of future steps in target
         normalize=False,
-        data_centers=None,
-        data_scales=None,
-        data_nonzeromins=None,
         dates=None,
     ):
         super().__init__()
@@ -241,9 +246,6 @@ class ERA5Dataset(Dataset):
         self.future_size = future_size
         self.history_size = history_size
         self.normalize = normalize
-        self.centers = data_centers
-        self.scales = data_scales
-        self.nonzeromins = data_nonzeromins
         self.dates = dates
 
     def __len__(self):
@@ -317,6 +319,9 @@ class ERA5Dataset(Dataset):
     def set_nonzeromins(self, nzmins):
         self.nonzeromins = nzmins.to("cpu")
 
+    def enable_normalization(self, normalize):
+        self.normalize = normalize
+
     def get_bydates(self, dates):
         if self.dates is None:
             raise ValueError("Dates information is not available in this dataset.")
@@ -350,9 +355,6 @@ class MultiERA5Dataset(ERA5Dataset):
         history_size=2,  # number of steps (past+current) in input
         future_size=1,  # number of future steps in target
         normalize=False,
-        data_centers=None,
-        data_scales=None,
-        data_nonzeromins=None,
         dates=None,
     ):
         assert isinstance(
@@ -369,9 +371,6 @@ class MultiERA5Dataset(ERA5Dataset):
             history_size,
             future_size,
             normalize,
-            data_centers,
-            data_scales,
-            data_nonzeromins,
             dates,
         )
 

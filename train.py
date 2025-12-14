@@ -88,16 +88,16 @@ class trainer:
                 )
                 data_array[k, :] = fv[:]
         # set up mask on every process
+        if ismain():
+            tr_start = timeit.default_timer()
         masks = np.empty([len(load_variables), fvshape[-2], fvshape[-1]], dtype=bool)
         for k in range(len(load_variables)):
             masks[k] = np.all(data_array[k][:] == 0, axis=0)
         masks = np.invert(masks)
         self.masks = torch.from_numpy(masks).to(device=self.device)
-        # self.dem_mask = None
-        # if "dem" in load_variables:
-        #     self.dem_mask = torch.from_numpy(
-        #         data_array[load_variables.index("dem"), 0] != 0
-        #     ).to(device=self.device)
+        if ismain():
+            elapsed = timeit.default_timer() - tr_start
+            print(f"Computing physical masks takes {elapsed:.3f}s.")
         # set up normalization method for each variable
         if "custom_norm" in config and config["custom_norm"]:
             custom_norm = config["custom_norm"]
@@ -109,6 +109,8 @@ class trainer:
             self.history_size = 2
         if ismain():
             tr_start = timeit.default_timer()
+        if self.config["hot_start"] or self.config["fine_tune"]:
+            compute_stats = False
         (
             self.train_dataloader,
             self.val_dataloader,
@@ -127,11 +129,12 @@ class trainer:
             split=(0.9, 0.1),
             history_size=self.history_size,
             masks=self.masks.to("cpu"),
+            compute_stats=compute_stats,
         )
         if ismain():
             elapsed = timeit.default_timer() - tr_start
             print(f"Creating dataloaders takes {elapsed:.3f}s.")
-            if print_summary:
+            if print_summary and compute_stats:
                 print("===========================================================")
                 print("Variable             Center        Scale        Nonzeromins")
                 print("===========================================================")
@@ -240,7 +243,7 @@ class trainer:
             )
         if print_summary and ismain():
             from torchinfo import summary
-   
+
             tr_start = timeit.default_timer()
             summary(
                 model,
