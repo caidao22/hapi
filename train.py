@@ -111,6 +111,8 @@ class trainer:
             tr_start = timeit.default_timer()
         if self.config["hot_start"] or self.config["fine_tune"]:
             compute_stats = False
+        else:
+            compute_stats = True
         (
             self.train_dataloader,
             self.val_dataloader,
