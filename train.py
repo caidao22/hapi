@@ -26,7 +26,6 @@ from distributed import (
 
 from torch.nn.modules.utils import consume_prefix_in_state_dict_if_present
 
-from models.swin_transformer_rope import RoPESwinTransformer
 from models.swin_transformer_v2 import SwinTransformerV2, PerceptualLoss
 
 torch.backends.cudnn.allow_tf32 = False  # default is true
@@ -213,6 +212,8 @@ class trainer:
                 use_checkpoint=use_checkpoint,
             ).to(self.device, dtype=torch.get_default_dtype())
         elif self.config["parameters"]["model"] == "swinrope":  # TODO: add history_size
+            from models.swin_transformer_rope import RoPESwinTransformer
+
             model = RoPESwinTransformer(
                 img_size=self.grid_size,
                 in_chans=len(self.config["in_variables"]),
