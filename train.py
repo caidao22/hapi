@@ -193,6 +193,10 @@ class trainer:
             use_checkpoint = self.config["parameters"]["use_checkpoint"]
         else:
             use_checkpoint = False
+        if "gated_attn" in self.config["parameters"]:
+            gated_attn = self.config["parameters"]["gated_attn"]
+        else:
+            gated_attn = False
         if self.config["parameters"]["model"] == "swinv2":
             model = SwinTransformerV2(
                 img_size=self.grid_size,
@@ -210,6 +214,7 @@ class trainer:
                     len(self.config["in_variables"]) * 2**i for i in range(4)
                 ),
                 use_checkpoint=use_checkpoint,
+                gated_attn=gated_attn,
             ).to(self.device, dtype=torch.get_default_dtype())
         elif self.config["parameters"]["model"] == "swinrope":  # TODO: add history_size
             from models.swin_transformer_rope import RoPESwinTransformer

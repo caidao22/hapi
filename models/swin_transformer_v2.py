@@ -98,6 +98,7 @@ class WindowAttention(nn.Module):
         attn_drop=0.0,
         proj_drop=0.0,
         pretrained_window_size=[0, 0],
+        gated_attn=False,
     ):
 
         super().__init__()
@@ -105,6 +106,7 @@ class WindowAttention(nn.Module):
         self.window_size = window_size  # Wh, Ww
         self.pretrained_window_size = pretrained_window_size
         self.num_heads = num_heads
+        self.gated_attn = gated_attn
 
         self.logit_scale = nn.Parameter(
             torch.log(10 * torch.ones((num_heads, 1, 1))), requires_grad=True
@@ -168,13 +170,20 @@ class WindowAttention(nn.Module):
         relative_position_index = relative_coords.sum(-1)  # Wh*Ww, Wh*Ww
         self.register_buffer("relative_position_index", relative_position_index)
 
-        self.qkv = nn.Linear(dim, dim * 3, bias=False)
+        if gated_attn:
+            self.qkv = nn.Linear(dim, dim * 4, bias=False)  # plus dim for gate scores
+        else:
+            self.qkv = nn.Linear(dim, dim * 3, bias=False)
+
         if qkv_bias:
             self.q_bias = nn.Parameter(torch.zeros(dim))
             self.v_bias = nn.Parameter(torch.zeros(dim))
+            if gated_attn:
+                self.gate_bias = nn.Parameter(torch.zeros(dim))
         else:
             self.q_bias = None
             self.v_bias = None
+
         self.attn_drop = nn.Dropout(attn_drop)
         self.proj = nn.Linear(dim, dim)
         self.proj_drop = nn.Dropout(proj_drop)
@@ -188,16 +197,34 @@ class WindowAttention(nn.Module):
         """
         B_, N, C = x.shape
         qkv_bias = None
-        if self.q_bias is not None:
-            qkv_bias = torch.cat(
-                (
-                    self.q_bias,
-                    torch.zeros_like(self.v_bias, requires_grad=False),
-                    self.v_bias,
+        if self.gated_attn:
+            if self.q_bias is not None:
+                qkv_bias = torch.cat(
+                    (
+                        self.q_bias,
+                        torch.zeros_like(self.v_bias, requires_grad=False),
+                        self.v_bias,
+                        self.gate_bias,
+                    )
                 )
+            qkv_gate = F.linear(input=x, weight=self.qkv.weight, bias=qkv_bias)
+            qkv = rearrange(
+                qkv_gate, "B N (qkv H D) -> qkv B H N D", H=self.num_heads, qkv=4
             )
-        qkv = F.linear(input=x, weight=self.qkv.weight, bias=qkv_bias)
-        qkv = rearrange(qkv, "B N (qkv H D) -> qkv B H N D", H=self.num_heads, qkv=3)
+            gate_score = qkv[3]  # extract the gate score
+        else:
+            if self.q_bias is not None:
+                qkv_bias = torch.cat(
+                    (
+                        self.q_bias,
+                        torch.zeros_like(self.v_bias, requires_grad=False),
+                        self.v_bias,
+                    )
+                )
+            qkv = F.linear(input=x, weight=self.qkv.weight, bias=qkv_bias)
+            qkv = rearrange(
+                qkv, "B N (qkv H D) -> qkv B H N D", H=self.num_heads, qkv=3
+            )
         q, k, v = (
             qkv[0],
             qkv[1],
@@ -240,7 +267,10 @@ class WindowAttention(nn.Module):
 
         attn = self.attn_drop(attn)
 
-        x = rearrange(attn @ v, "B H N C -> B N (H C)")
+        x = attn @ v
+        if self.gated_attn:
+            x = x * torch.sigmoid(gate_score)
+        x = rearrange(x, "B H N C -> B N (H C)")
         x = self.proj(x)
         x = self.proj_drop(x)
         return x
@@ -282,6 +312,7 @@ class SwinTransformerBlock(nn.Module):
         act_layer (nn.Module, optional): Activation layer. Default: nn.GELU
         norm_layer (nn.Module, optional): Normalization layer.  Default: nn.LayerNorm
         pretrained_window_size (int): Window size in pre-training.
+        gated_attn (bool, optional): If True, use gated_attn attention. Default: False
     """
 
     def __init__(
@@ -300,6 +331,7 @@ class SwinTransformerBlock(nn.Module):
         norm_layer=nn.LayerNorm,
         extra_norm=False,
         pretrained_window_size=0,
+        gated_attn=False,
     ):
         super().__init__()
         self.dim = dim
@@ -325,6 +357,7 @@ class SwinTransformerBlock(nn.Module):
             attn_drop=attn_drop,
             proj_drop=drop,
             pretrained_window_size=to_2tuple(pretrained_window_size),
+            gated_attn=gated_attn,
         )
 
         self.drop_path = DropPath(drop_path) if drop_path > 0.0 else nn.Identity()
@@ -544,6 +577,7 @@ class BasicLayer(nn.Module):
         downsample (nn.Module | None, optional): Downsample layer at the end of the layer. Default: None
         use_checkpoint (bool): Whether to use checkpointing to save memory. Default: False.
         pretrained_window_size (int): Local window size in pre-training.
+        gated_attn (bool, optional): If True, use gated_attn attention. Default: False
     """
 
     def __init__(
@@ -562,6 +596,7 @@ class BasicLayer(nn.Module):
         downsample=None,
         use_checkpoint=False,
         pretrained_window_size=0,
+        gated_attn=False,
     ):
 
         super().__init__()
@@ -589,6 +624,7 @@ class BasicLayer(nn.Module):
                     norm_layer=norm_layer,
                     extra_norm=True if (depth >= 18 and (i + 1) % 6 == 0) else False,
                     pretrained_window_size=pretrained_window_size,
+                    gated_attn=gated_attn,
                 )
                 for i in range(depth)
             ]
@@ -649,6 +685,7 @@ class BasicLayer_up(nn.Module):
         norm_layer (nn.Module, optional): Normalization layer. Default: nn.LayerNorm
         upsample (nn.Module | None, optional): upsample layer at the end of the layer. Default: None
         use_checkpoint (bool): Whether to use checkpointing to save memory. Default: False.
+        gated_attn (bool, optional): If True, use gated_attn attention. Default: False
     """
 
     def __init__(
@@ -666,6 +703,7 @@ class BasicLayer_up(nn.Module):
         norm_layer=nn.LayerNorm,
         upsample=None,
         use_checkpoint=False,
+        gated_attn=False,
     ):
 
         super().__init__()
@@ -691,6 +729,7 @@ class BasicLayer_up(nn.Module):
                         drop_path[i] if isinstance(drop_path, list) else drop_path
                     ),
                     norm_layer=norm_layer,
+                    gated_attn=gated_attn,
                 )
                 for i in range(depth)
             ]
@@ -902,6 +941,7 @@ class SwinTransformerV2(nn.Module):
         patch_norm (bool): If True, add normalization after patch embedding. Default: True
         use_checkpoint (bool): Whether to use checkpointing to save memory. Default: False
         pretrained_window_sizes (tuple(int)): Pretrained window sizes of each layer.
+        gated_attn (bool, optional): If True, use gated_attn attention. Default: False
     """
 
     def __init__(
@@ -925,6 +965,7 @@ class SwinTransformerV2(nn.Module):
         patch_norm=True,
         use_checkpoint=False,
         pretrained_window_sizes=[0, 0, 0, 0],
+        gated_attn=False,
         **kwargs,
     ):
         super().__init__()
@@ -992,6 +1033,7 @@ class SwinTransformerV2(nn.Module):
                 # downsample = None,
                 use_checkpoint=use_checkpoint,
                 pretrained_window_size=pretrained_window_sizes[i_layer],
+                gated_attn=gated_attn,
             )
             self.layers.append(layer)
 
@@ -1039,6 +1081,7 @@ class SwinTransformerV2(nn.Module):
                 norm_layer=norm_layer,
                 upsample=PatchUnmerge,
                 use_checkpoint=use_checkpoint,
+                gated_attn=gated_attn,
             )
             self.layers_up.append(layer_up)
             self.layers_concat_linear.append(concat_linear)
