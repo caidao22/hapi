@@ -3,7 +3,8 @@ from torch.utils.data import DataLoader, Dataset
 from torch.utils.data.distributed import DistributedSampler
 import torch.distributed as dist
 import numpy as np
-from distributed import all_reduce_list
+from distributed import ismain,all_reduce_list
+import os.path
 
 
 def get_dataloaders(
@@ -20,6 +21,7 @@ def get_dataloaders(
     dt=1,  # stride for generating data, e.g. dt=2 for hourly data means the data interval is 2 hours, by default we do one step ahead
     dates=None,
     masks=None,
+    stats_path=None,
     compute_stats=True,
 ):
     is_multi = isinstance(data_array, (list, tuple))
@@ -132,7 +134,16 @@ def get_dataloaders(
     else:
         val_sampler = None
         val_dataloader = None
-    if compute_stats:
+    have_stats = False
+    if stats_path is not None and os.path.exists(stats_path):
+        with np.load(stats_path) as stats:
+            means = torch.from_numpy(stats["means"])
+            stds = torch.from_numpy(stats["stds"])
+            mins = torch.from_numpy(stats["mins"])
+            maxs = torch.from_numpy(stats["maxs"])
+            nzmins = torch.from_numpy(stats["nzmins"])
+        have_stats = True
+    elif compute_stats:
         # Compute centers and scales on CPU
         means, stds, mins, maxs, nzmins = compute_dataloader_stats(
             train_dataloader,
@@ -141,6 +152,17 @@ def get_dataloaders(
             device=device,
             masks=masks,
         )
+        have_stats = True
+        if ismain() and stats_path is not None:
+            np.savez(
+                stats_path,
+                means=means,
+                stds=stds,
+                mins=mins,
+                maxs=maxs,
+                nzmins=nzmins,
+            )
+    if have_stats:
         centers = means
         scales = stds
         if custom_norm:  # not empty

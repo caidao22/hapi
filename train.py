@@ -130,6 +130,7 @@ class trainer:
             split=(0.9, 0.1),
             history_size=self.history_size,
             masks=self.masks.to("cpu"),
+            stats_path=f"{config['inputdir']}/normalization_stats.npz", # save stats to file so that they can be reused in following runs
             compute_stats=compute_stats,
         )
         if ismain():
