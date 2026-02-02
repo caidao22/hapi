@@ -120,6 +120,7 @@ class inference(trainer):
             ],  # 3 corresponds to 6hr interval for 2-hourly data; 1 corresponds to 24hr interval for daily data
             dates=date,
             compute_stats=False,
+            stats_path=f"{config['inputdir']}/normalization_stats.npz",  # load stats saved during training
         )
         print(
             "finished creating test dataset for the time from",
@@ -212,6 +213,7 @@ class inference(trainer):
                 target_all = all_gather_varlen(target, device=self.device)
                 idx = torch.cat(idx_all)
                 pred = torch.cat(pred_all)
+                target = torch.cat(target_all)
             if ismain():
                 idx_sorted, order = torch.sort(idx)
                 pred_sorted = pred[order]
