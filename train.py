@@ -54,6 +54,9 @@ class trainer:
         start_idx, end_idx = [fvshape[0] * i // 100 for i in data_percentage_range]
         fvshape[0] = end_idx - start_idx
 
+        if ismain() and not os.path.exists(config["outdir"]):
+            os.makedirs(config["outdir"])
+        self.config["checkpoint_path"] = config["outdir"]  # add a new entry
         if "mmapdir" in config and config["mmapdir"]:
             if ismain():
                 tr_start = timeit.default_timer()
@@ -116,6 +119,26 @@ class trainer:
             self.history_size = 2
         if ismain():
             tr_start = timeit.default_timer()
+
+        # validate model checkpoints for hot start or loading petrained model
+        if self.config["hot_start"] and not self.checkpoint_exists(
+            load_best=False, filepath=self.config["outdir"]
+        ):
+            self.config["hot_start"] = False
+            if ismain():
+                print(f"Hot start disabled: checkpoint not found.")
+        if not self.config["hot_start"] and self.config["fine_tune"]:
+            if os.path.samefile(self.config["pretraindir"], self.config["outdir"]):
+                raise FileExistsError(
+                    f"Pretraindir is the same with outdir: {filepath}"
+                )
+            if not self.checkpoint_exists(
+                load_best=False, filepath=self.config["pretraindir"]
+            ):
+                self.config["fine_tune"] = False
+                if ismain():
+                    print(f"Fine-tuning disabled: checkpoint not found.")
+
         if self.config["hot_start"] or self.config["fine_tune"]:
             compute_stats = False
         else:
@@ -138,8 +161,7 @@ class trainer:
             split=(0.9, 0.1),
             history_size=self.history_size,
             masks=self.masks.to("cpu"),
-            stats_path=f"{config['inputdir']}/normalization_stats.npz", # save stats to file so that they can be reused in following runs
-            compute_stats=compute_stats,
+            stats_path=f"{config['inputdir']}/normalization_stats.npz",  # save stats to file so that they can be reused in following runs
         )
         if ismain():
             elapsed = timeit.default_timer() - tr_start
@@ -292,16 +314,12 @@ class trainer:
         return wmae
 
     def train(self):
-        filepath = self.config["outdir"]
-        if ismain() and not os.path.exists(filepath):
-            os.makedirs(filepath)
-        self.config["checkpoint_path"] = filepath  # add a new entry
         if self.config["wandblogger"]:
             if (
                 self.conn.isdistributed and self.conn.rank % 8 == 0
             ):  # culprit: wandb sweep does not work for multi-rank training since config parameters do not exist on some ranks
                 run = wandb.init(
-                    dir=filepath,
+                    dir=self.config["outdir"],
                     project="swin-flood",
                     group=self.config["group"],
                     id=self.config["group"] + "_rank" + str(self.conn.rank),
@@ -310,7 +328,7 @@ class trainer:
                 )
             else:
                 run = wandb.init(
-                    dir=filepath,
+                    dir=self.config["outdir"],
                     project="swin-flood",  # config=self.config # buggy init() changes entry type to string
                 )
             self.config["parameters"].update(
@@ -351,17 +369,15 @@ class trainer:
             self.optimizer,
             len(self.train_dataloader),
         )
+        # prioritize hot start over loading pretrained model
         if self.config["hot_start"]:
-            self.restore_checkpoint(load_best=False, filepath=filepath)
+            self.restore_checkpoint(load_best=False, filepath=self.config["outdir"])
         elif self.config["fine_tune"]:
-            if os.path.samefile(self.config["pretraindir"], filepath):
-                raise FileExistsError(
-                    f"Pretraindir is the same with outdir: {filepath}"
-                )
             self.restore_checkpoint(
                 load_best=False, filepath=self.config["pretraindir"], modelonly=True
             )
             self.best_val_metric = float("inf")  # reset the best metric
+        # training loop
         for epoch in range(self.current_epoch, self.config["parameters"]["epochs"]):
             if self.conn.isdistributed:
                 self.train_sampler.set_epoch(epoch)
@@ -413,9 +429,18 @@ class trainer:
         if is_best:
             shutil.copy(modelfile, filepath + "/model_best.pth.tar")
 
+    def checkpoint_exists(self, load_best, filepath=".", filename="checkpoint"):
+        modelfile = filepath + (
+            "/model_best.pth.tar" if load_best else "/" + filename + ".pth.tar"
+        )
+        if not os.path.exists(modelfile):
+            return False
+        else:
+            return True
+
     def restore_checkpoint(
         self,
-        load_best=True,
+        load_best,
         filepath=".",
         filename="checkpoint",
         modelonly=False,
