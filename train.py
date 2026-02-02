@@ -35,7 +35,10 @@ print_summary = True
 
 
 class trainer:
-    def __init__(self, config, args):
+    def __init__(self, config, args, data_percentage_range=(0, 100)):
+        """
+        data_percentage_range: [0,100] corresponds to all the data; [0,50] the first half; [50, 100] the second half
+        """
         self.config = config
         self.args = args
         self.conn = DistributedSetup()
@@ -46,8 +49,11 @@ class trainer:
             mmap_mode="r",
         )
         # read shape without loading the file
-        fvshape = fv.shape
+        fvshape = list(fv.shape)
         self.grid_size = (fvshape[-2], fvshape[-1])
+        start_idx, end_idx = [fvshape[0] * i // 100 for i in data_percentage_range]
+        fvshape[0] = end_idx - start_idx
+
         if "mmapdir" in config and config["mmapdir"]:
             if ismain():
                 tr_start = timeit.default_timer()
@@ -78,13 +84,14 @@ class trainer:
                     f"{config['mmapdir']}/{var}_{config['step_interval_tag']}_{config['years']}.npy",
                     mmap_mode="r",
                 )
-                data_array.append(onevar)
+                data_array.append(onevar[start_idx:end_idx])
         else:
             data_array = np.empty([len(load_variables), *fvshape], dtype=np.float32)
             for k, var in enumerate(load_variables):
                 fv = np.load(
                     f"{config['inputdir']}/{var}_{config['step_interval_tag']}_{config['years']}.npy"
                 )
+                fv = fv[start_idx:end_idx]
                 data_array[k, :] = fv[:]
         # set up mask on every process
         if ismain():
@@ -97,6 +104,7 @@ class trainer:
         if ismain():
             elapsed = timeit.default_timer() - tr_start
             print(f"Computing physical masks takes {elapsed:.3f}s.")
+
         # set up normalization method for each variable
         if "custom_norm" in config and config["custom_norm"]:
             custom_norm = config["custom_norm"]
