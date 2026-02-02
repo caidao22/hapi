@@ -16,22 +16,28 @@ OUT_DIR = Path("/lcrc/project/generative_hydrology/hongzh/5km")
 
 return_levels = [1.5, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0]
 INPUT_FILES = [f"flood_threshold_glofas_v4_rl_{rl:.1f}.nc" for rl in return_levels]
-
-# Target global 0.1° grid
-lon_new = np.arange(-180, 180, 0.1)
-lat_new = np.arange(90, -60, -0.1)  # north → south
-target_grid = xr.Dataset(
-    {
-        "lon": (["lon"], lon_new),
-        "lat": (["lat"], lat_new),
-    }
-)
-
+# ERA5-land grid
+# lon_start, lon_end = -125.0, -67.5
+# lat_start, lat_end = 50.0, 24.5
+# GoFLAS grid
+lon_start, lon_end = -124.925, -67.375
+lat_start, lat_end = 52.975, 27.425
+eps = 1e-5  # small value to include the boundary points
 # Bounding box for cropping (US + nearby regions)
-LON_SLICE = slice(-125.001, -67.5)
-LAT_SLICE = slice(50.001, 24.5)
+LON_SLICE = slice(lon_start - eps, lon_end + eps)
+LAT_SLICE = slice(lat_start + eps, lat_end - eps)
 
 def regrid_and_crop(input_path: Path, output_path: Path, regridder=None):
+    # Target global 0.1° grid
+    lon_new = np.arange(-180, 180, 0.1)
+    lat_new = np.arange(90, -60, -0.1)  # north → south
+    target_grid = xr.Dataset(
+        {
+            "lon": (["lon"], lon_new),
+            "lat": (["lat"], lat_new),
+        }
+    )
+
     print(f"➡️ Processing {input_path.name}")
     # Open dataset
     ds = xr.open_dataset(input_path)
@@ -69,4 +75,5 @@ if __name__ == "__main__":
             print(f"⚠️ Skipping missing file: {in_path}")
             continue
 
-        regridder = regrid_and_crop(in_path, out_path, regridder=regridder)
+        # regridder = regrid_and_crop(in_path, out_path, regridder=regridder)
+        crop(in_path, out_path)
