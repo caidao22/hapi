@@ -644,14 +644,38 @@ class trainer:
             )
         return val_time, logs
 
+    def mem_prof(self):
+        torch.cuda.memory._record_memory_history(max_entries=100000)
+        self.model = self.get_model()
+        self.ploss_model = None
+        self.optimizer = optim.AdamW(
+            self.model.parameters(),
+            lr=1e-5,
+            amsgrad=False,
+            betas=(0.9, 0.999),
+            eps=1e-14,
+            weight_decay=self.config["parameters"]["weight_decay"],
+            fused=True,
+        )
+        _, _ = self.train_one_epoch(0)
+        torch.cuda.memory._dump_snapshot(f"memory_prof.pickle")
+        torch.cuda.memory._record_memory_history(enabled=None)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--yaml_config", default="./config/singlestep.yaml", type=str)
+    parser.add_argument("--mem_prof", action="store_true", help="memory profiling mode")
     args = parser.parse_args()
 
     with open(os.path.abspath(args.yaml_config)) as stream:
         yaml = YAML()
         config = yaml.load(stream)
-    tr = trainer(config, args)
-    tr.train()
+    if not args.mem_prof:
+        tr = trainer(config, args)
+        tr.train()
+    else:
+        tr = trainer(
+            config, args, data_percentage_range=(0, 1)
+        )  # use a small subset for memory profiling
+        tr.mem_prof()
