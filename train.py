@@ -296,6 +296,7 @@ class trainer:
                 device=self.device,
             )
             elapsed = timeit.default_timer() - tr_start
+            torch.cuda.empty_cache()
             print(f"Printing model summary takes {elapsed:.3f}s")
         return model
 
@@ -448,7 +449,7 @@ class trainer:
         modelfile = filepath + (
             "/model_best.pth.tar" if load_best else "/" + filename + ".pth.tar"
         )
-        state = torch.load(modelfile, map_location=self.conn.device, weights_only=False)
+        state = torch.load(modelfile, map_location="cpu", weights_only=False)
         if "best_val_metric" in state:
             self.best_val_metric = state["best_val_metric"]
             if ismain():
