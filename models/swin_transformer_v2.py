@@ -970,6 +970,7 @@ class SwinTransformerV2(nn.Module):
         use_checkpoint=False,
         pretrained_window_sizes=[0, 0, 0, 0],
         gated_attn=False,
+        use_skip_connections=True,
         **kwargs,
     ):
         super().__init__()
@@ -983,6 +984,7 @@ class SwinTransformerV2(nn.Module):
         self.patch_norm = patch_norm
         self.num_features = int(embed_dim * 2 ** (self.num_layers - 1))
         self.mlp_ratio = mlp_ratio
+        self.use_skip_connections = use_skip_connections
 
         # split image into non-overlapping patches
         self.patch_embed = PatchEmbed(
@@ -1057,13 +1059,15 @@ class SwinTransformerV2(nn.Module):
             out_chans=out_chans,
         )
         self.layers_up = nn.ModuleList()
-        self.layers_concat_linear = nn.ModuleList()
+        self.layers_concat_linear = nn.ModuleList() if use_skip_connections else None
         for i_layer in range(self.num_layers - 1):
-            concat_linear = nn.Linear(
-                2 * int(embed_dim * 2 ** (self.num_layers - 1 - i_layer)),
-                int(embed_dim * 2 ** (self.num_layers - 1 - i_layer)),
-                bias=False,
-            )
+            if use_skip_connections:
+                concat_linear = nn.Linear(
+                    2 * int(embed_dim * 2 ** (self.num_layers - 1 - i_layer)),
+                    int(embed_dim * 2 ** (self.num_layers - 1 - i_layer)),
+                    bias=False,
+                )
+                self.layers_concat_linear.append(concat_linear)
             layer_up = BasicLayer_up(
                 dim=int(embed_dim * 2 ** (self.num_layers - 2 - i_layer)),
                 input_resolution=(
@@ -1088,7 +1092,6 @@ class SwinTransformerV2(nn.Module):
                 gated_attn=gated_attn,
             )
             self.layers_up.append(layer_up)
-            self.layers_concat_linear.append(concat_linear)
 
         self.apply(self._init_weights)
         for bly in self.layers:
@@ -1131,8 +1134,9 @@ class SwinTransformerV2(nn.Module):
 
     def forward_up(self, x: torch.Tensor, skips: list[torch.Tensor]) -> torch.Tensor:
         for i, layer in enumerate(self.layers_up):
-            x = torch.cat([x, skips[self.num_layers - 2 - i]], -1)
-            x = self.layers_concat_linear[i](x)
+            if self.use_skip_connections:
+                x = torch.cat([x, skips[self.num_layers - 2 - i]], -1)
+                x = self.layers_concat_linear[i](x)
             x = layer(x)
         # x = x.permute(0, 3, 1, 2)  # B H W C -> B C H W
         # x = self.unproj(x)

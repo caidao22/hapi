@@ -228,6 +228,10 @@ class trainer:
             gated_attn = self.config["parameters"]["gated_attn"]
         else:
             gated_attn = False
+        if "use_skip_connections" in self.config["parameters"]:
+            use_skip_connections = self.config["parameters"]["use_skip_connections"]
+        else:
+            use_skip_connections = True
         if self.config["parameters"]["model"] == "swinv2":
             model = SwinTransformerV2(
                 img_size=self.grid_size,
@@ -246,6 +250,7 @@ class trainer:
                 ),
                 use_checkpoint=use_checkpoint,
                 gated_attn=gated_attn,
+                use_skip_connections=use_skip_connections,
             ).to(self.device, dtype=torch.get_default_dtype())
         elif self.config["parameters"]["model"] == "swinrope":  # TODO: add history_size
             from models.swin_transformer_rope import RoPESwinTransformer
