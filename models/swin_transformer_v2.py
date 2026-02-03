@@ -87,6 +87,7 @@ class WindowAttention(nn.Module):
         attn_drop (float, optional): Dropout ratio of attention weight. Default: 0.0
         proj_drop (float, optional): Dropout ratio of output. Default: 0.0
         pretrained_window_size (tuple[int]): The height and width of the window in pre-training.
+        use_fused_attn (bool, optional): If True, use torch.nn.functional.scaled_dot_product_attention. Default: False
     """
 
     def __init__(
@@ -99,6 +100,7 @@ class WindowAttention(nn.Module):
         proj_drop=0.0,
         pretrained_window_size=[0, 0],
         gated_attn=False,
+        use_fused_attn=False,
     ):
 
         super().__init__()
@@ -107,6 +109,8 @@ class WindowAttention(nn.Module):
         self.pretrained_window_size = pretrained_window_size
         self.num_heads = num_heads
         self.gated_attn = gated_attn
+        self.use_fused_attn = use_fused_attn
+        self.head_dim = dim // num_heads
 
         self.logit_scale = nn.Parameter(
             torch.log(10 * torch.ones((num_heads, 1, 1))), requires_grad=True
@@ -196,6 +200,24 @@ class WindowAttention(nn.Module):
         self.proj_drop = nn.Dropout(proj_drop, inplace=True)
         self.softmax = nn.Softmax(dim=-1)
 
+    def _get_rel_pos_bias(self) -> torch.Tensor:
+        """Compute relative position bias."""
+        relative_position_bias_table = self.cpb_mlp(self.relative_coords_table).view(
+            -1, self.num_heads
+        )
+        relative_position_bias = relative_position_bias_table[
+            self.relative_position_index.view(-1)
+        ].view(
+            self.window_size[0] * self.window_size[1],
+            self.window_size[0] * self.window_size[1],
+            -1,
+        )  # Wh*Ww,Wh*Ww,nH
+        relative_position_bias = rearrange(
+            relative_position_bias, "H W N -> N H W"
+        )  # nH, Wh*Ww, Wh*Ww
+        relative_position_bias = 16 * torch.sigmoid(relative_position_bias)
+        return relative_position_bias
+
     def forward(self, x, mask=None):
         """
         Args:
@@ -238,43 +260,59 @@ class WindowAttention(nn.Module):
             qkv[2],
         )  # make torchscript happy (cannot use tensor as tuple)
 
-        # cosine attention
-        attn = F.normalize(q, dim=-1) @ F.normalize(k, dim=-1).transpose(-2, -1)
-        logit_scale = torch.clamp(
-            self.logit_scale,
-            max=torch.log(torch.tensor(1.0 / 0.01, device=self.logit_scale.device)),
-        ).exp()
-        attn = attn * logit_scale
+        # Apply cosine normalization for Swin V2
+        q = F.normalize(q, dim=-1)
+        k = F.normalize(k, dim=-1)
 
-        relative_position_bias_table = self.cpb_mlp(self.relative_coords_table).view(
-            -1, self.num_heads
-        )
-        relative_position_bias = relative_position_bias_table[
-            self.relative_position_index.view(-1)
-        ].view(
-            self.window_size[0] * self.window_size[1],
-            self.window_size[0] * self.window_size[1],
-            -1,
-        )  # Wh*Ww,Wh*Ww,nH
-        relative_position_bias = rearrange(
-            relative_position_bias, "H W N -> N H W"
-        )  # nH, Wh*Ww, Wh*Ww
-        relative_position_bias = 16 * torch.sigmoid(relative_position_bias)
-        attn = attn + relative_position_bias.unsqueeze(0)
+        # Get logit scale
+        logit_scale = torch.clamp(self.logit_scale, max=self.logit_scale_max).exp()
 
-        if mask is not None:
-            nW = mask.shape[0]
-            attn = attn.view(B_ // nW, nW, self.num_heads, N, N) + mask.unsqueeze(
-                1
-            ).unsqueeze(0)
-            attn = attn.view(-1, self.num_heads, N, N)
-            attn = self.softmax(attn)
+        # Get relative position bias
+        relative_position_bias = self._get_rel_pos_bias()  # nH, Wh*Ww, Wh*Ww
+
+        if self.use_fused_attn:
+            # Use fused attention with attn_mask for bias
+            # Combine relative position bias and window mask
+            # attn_bias shape: (B_, num_heads, N, N)
+            attn_bias = relative_position_bias.unsqueeze(0).expand(B_, -1, -1, -1)
+
+            if mask is not None:
+                nW = mask.shape[0]
+                # Reshape to (B_//nW, nW, num_heads, N, N) and add mask
+                attn_bias = attn_bias.view(B_ // nW, nW, self.num_heads, N, N)
+                attn_bias = attn_bias + mask.unsqueeze(1).unsqueeze(0)
+                attn_bias = attn_bias.view(B_, self.num_heads, N, N)
+
+            # Scale q by logit_scale (since we use cosine attention)
+            q = q * logit_scale
+
+            # Use scaled_dot_product_attention
+            # Note: dropout is applied inside when training
+            x = F.scaled_dot_product_attention(
+                q, k, v,
+                attn_mask=attn_bias,
+                dropout_p=self.attn_drop.p if self.training else 0.0,
+                scale=1.0,  # We already scaled q
+            )
         else:
-            attn = self.softmax(attn)
+            # Original implementation
+            attn = q @ k.transpose(-2, -1)
+            attn = attn * logit_scale
+            attn = attn + relative_position_bias.unsqueeze(0)
 
-        attn = self.attn_drop(attn)
+            if mask is not None:
+                nW = mask.shape[0]
+                attn = attn.view(B_ // nW, nW, self.num_heads, N, N) + mask.unsqueeze(
+                    1
+                ).unsqueeze(0)
+                attn = attn.view(-1, self.num_heads, N, N)
+                attn = self.softmax(attn)
+            else:
+                attn = self.softmax(attn)
 
-        x = attn @ v
+            attn = self.attn_drop(attn)
+            x = attn @ v
+
         if self.gated_attn:
             x = x * torch.sigmoid(gate_score)
         x = rearrange(x, "B H N C -> B N (H C)")
@@ -320,6 +358,7 @@ class SwinTransformerBlock(nn.Module):
         norm_layer (nn.Module, optional): Normalization layer.  Default: nn.LayerNorm
         pretrained_window_size (int): Window size in pre-training.
         gated_attn (bool, optional): If True, use gated_attn attention. Default: False
+        use_fused_attn (bool, optional): If True, use fused attention. Default: False
     """
 
     def __init__(
@@ -339,6 +378,7 @@ class SwinTransformerBlock(nn.Module):
         extra_norm=False,
         pretrained_window_size=0,
         gated_attn=False,
+        use_fused_attn=False,
     ):
         super().__init__()
         self.dim = dim
@@ -365,6 +405,7 @@ class SwinTransformerBlock(nn.Module):
             proj_drop=drop,
             pretrained_window_size=to_2tuple(pretrained_window_size),
             gated_attn=gated_attn,
+            use_fused_attn=use_fused_attn,
         )
 
         self.drop_path = DropPath(drop_path) if drop_path > 0.0 else nn.Identity()
@@ -589,6 +630,7 @@ class BasicLayer(nn.Module):
         use_checkpoint (bool): Whether to use checkpointing to save memory. Default: False.
         pretrained_window_size (int): Local window size in pre-training.
         gated_attn (bool, optional): If True, use gated_attn attention. Default: False
+        use_fused_attn (bool, optional): If True, use fused attention. Default: False
     """
 
     def __init__(
@@ -608,6 +650,7 @@ class BasicLayer(nn.Module):
         use_checkpoint=False,
         pretrained_window_size=0,
         gated_attn=False,
+        use_fused_attn=False,
     ):
 
         super().__init__()
@@ -636,6 +679,7 @@ class BasicLayer(nn.Module):
                     extra_norm=True if (depth >= 18 and (i + 1) % 6 == 0) else False,
                     pretrained_window_size=pretrained_window_size,
                     gated_attn=gated_attn,
+                    use_fused_attn=use_fused_attn,
                 )
                 for i in range(depth)
             ]
@@ -700,6 +744,7 @@ class BasicLayer_up(nn.Module):
         upsample (nn.Module | None, optional): upsample layer at the end of the layer. Default: None
         use_checkpoint (bool): Whether to use checkpointing to save memory. Default: False.
         gated_attn (bool, optional): If True, use gated_attn attention. Default: False
+        use_fused_attn (bool, optional): If True, use fused attention. Default: False
     """
 
     def __init__(
@@ -718,6 +763,7 @@ class BasicLayer_up(nn.Module):
         upsample=None,
         use_checkpoint=False,
         gated_attn=False,
+        use_fused_attn=False,
     ):
 
         super().__init__()
@@ -744,6 +790,7 @@ class BasicLayer_up(nn.Module):
                     ),
                     norm_layer=norm_layer,
                     gated_attn=gated_attn,
+                    use_fused_attn=use_fused_attn,
                 )
                 for i in range(depth)
             ]
@@ -959,6 +1006,7 @@ class SwinTransformerV2(nn.Module):
         use_checkpoint (bool): Whether to use checkpointing to save memory. Default: False
         pretrained_window_sizes (tuple(int)): Pretrained window sizes of each layer.
         gated_attn (bool, optional): If True, use gated_attn attention. Default: False
+        use_fused_attn (bool, optional): If True, use fused attention (requires PyTorch 2.0+). Default: False
     """
 
     def __init__(
@@ -984,6 +1032,7 @@ class SwinTransformerV2(nn.Module):
         pretrained_window_sizes=[0, 0, 0, 0],
         gated_attn=False,
         use_skip_connections=True,
+        use_fused_attn=False,
         **kwargs,
     ):
         super().__init__()
@@ -1053,6 +1102,7 @@ class SwinTransformerV2(nn.Module):
                 use_checkpoint=use_checkpoint,
                 pretrained_window_size=pretrained_window_sizes[i_layer],
                 gated_attn=gated_attn,
+                use_fused_attn=use_fused_attn,
             )
             self.layers.append(layer)
 
@@ -1103,6 +1153,7 @@ class SwinTransformerV2(nn.Module):
                 upsample=PatchUnmerge,
                 use_checkpoint=use_checkpoint,
                 gated_attn=gated_attn,
+                use_fused_attn=use_fused_attn,
             )
             self.layers_up.append(layer_up)
 
