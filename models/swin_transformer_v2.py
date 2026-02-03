@@ -30,7 +30,7 @@ class Mlp(nn.Module):
         self.fc1 = nn.Linear(in_features, hidden_features)
         self.act = act_layer()
         self.fc2 = nn.Linear(hidden_features, out_features)
-        self.drop = nn.Dropout(drop)
+        self.drop = nn.Dropout(drop, inplace=True)
 
     def forward(self, x):
         x = self.fc1(x)
@@ -111,6 +111,10 @@ class WindowAttention(nn.Module):
         self.logit_scale = nn.Parameter(
             torch.log(10 * torch.ones((num_heads, 1, 1))), requires_grad=True
         )
+        # Cache the max logit scale value to avoid creating new tensor every forward pass
+        self.register_buffer(
+            "logit_scale_max", torch.log(torch.tensor(1.0 / 0.01)), persistent=False
+        )
 
         # mlp to generate continuous relative position bias
         self.cpb_mlp = nn.Sequential(
@@ -178,15 +182,18 @@ class WindowAttention(nn.Module):
         if qkv_bias:
             self.q_bias = nn.Parameter(torch.zeros(dim))
             self.v_bias = nn.Parameter(torch.zeros(dim))
+            # Register a zero buffer for k_bias to avoid creating new tensor every forward pass
+            self.register_buffer("k_bias", torch.zeros(dim), persistent=False)
             if gated_attn:
                 self.gate_bias = nn.Parameter(torch.zeros(dim))
         else:
             self.q_bias = None
             self.v_bias = None
+            self.k_bias = None
 
-        self.attn_drop = nn.Dropout(attn_drop)
+        self.attn_drop = nn.Dropout(attn_drop, inplace=True)
         self.proj = nn.Linear(dim, dim)
-        self.proj_drop = nn.Dropout(proj_drop)
+        self.proj_drop = nn.Dropout(proj_drop, inplace=True)
         self.softmax = nn.Softmax(dim=-1)
 
     def forward(self, x, mask=None):
@@ -202,7 +209,7 @@ class WindowAttention(nn.Module):
                 qkv_bias = torch.cat(
                     (
                         self.q_bias,
-                        torch.zeros_like(self.v_bias, requires_grad=False),
+                        self.k_bias,
                         self.v_bias,
                         self.gate_bias,
                     )
@@ -217,7 +224,7 @@ class WindowAttention(nn.Module):
                 qkv_bias = torch.cat(
                     (
                         self.q_bias,
-                        torch.zeros_like(self.v_bias, requires_grad=False),
+                        self.k_bias,
                         self.v_bias,
                     )
                 )
@@ -649,7 +656,10 @@ class BasicLayer(nn.Module):
             else:
                 x = blk(x)
         if self.downsample is not None:
-            x = self.downsample(x)
+            if self.use_checkpoint:
+                x = checkpoint.checkpoint(self.downsample, x, use_reentrant=False)
+            else:
+                x = self.downsample(x)
         return x
 
     def extra_repr(self) -> str:
@@ -749,7 +759,10 @@ class BasicLayer_up(nn.Module):
 
     def forward(self, x):
         if self.upsample is not None:
-            x = self.upsample(x)
+            if self.use_checkpoint:
+                x = checkpoint.checkpoint(self.upsample, x, use_reentrant=False)
+            else:
+                x = self.upsample(x)
         for blk in self.blocks:
             if self.use_checkpoint:
                 x = checkpoint.checkpoint(blk, x, use_reentrant=False)
@@ -1007,7 +1020,7 @@ class SwinTransformerV2(nn.Module):
             )
             trunc_normal_(self.absolute_pos_embed, std=0.02)
 
-        self.pos_drop = nn.Dropout(p=drop_rate)
+        self.pos_drop = nn.Dropout(p=drop_rate, inplace=True)
 
         # stochastic depth
         dpr = [
@@ -1121,20 +1134,21 @@ class SwinTransformerV2(nn.Module):
         if self.ape:
             x = x + self.absolute_pos_embed
         x = self.pos_drop(x)
-        skips = []
+        skips = [] if self.use_skip_connections else None
         for i, layer in enumerate(self.layers):
             if i < self.num_layers - 1:
                 x = layer(x)
-                skips.append(x)
+                if self.use_skip_connections:
+                    skips.append(x)
 
         # x = self.norm(x)  # B L C
         # x = self.avgpool(x.transpose(1, 2))  # B C 1
         # x = torch.flatten(x, 1)
         return x, skips
 
-    def forward_up(self, x: torch.Tensor, skips: list[torch.Tensor]) -> torch.Tensor:
+    def forward_up(self, x: torch.Tensor, skips: list[torch.Tensor] | None) -> torch.Tensor:
         for i, layer in enumerate(self.layers_up):
-            if self.use_skip_connections:
+            if self.use_skip_connections and skips is not None:
                 x = torch.cat([x, skips[self.num_layers - 2 - i]], -1)
                 x = self.layers_concat_linear[i](x)
             x = layer(x)
