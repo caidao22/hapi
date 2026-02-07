@@ -1231,17 +1231,4 @@ class SwinTransformerV2(nn.Module):
         return flops
 
 
-class PerceptualLoss(nn.Module):
-    def __init__(self, num_layers, features, criterion):
-        super().__init__()
-        self.num_layers = num_layers
-        self.features = features
-        self.criterion = criterion
 
-    def forward(self, pred, target):
-        loss = 0.0
-        _, pfeatures = self.features(pred)
-        _, tfeatures = self.features(target)
-        for pf, tf in zip(pfeatures, tfeatures):
-            loss = loss + self.criterion(pf, tf)
-        return loss

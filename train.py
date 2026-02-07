@@ -26,7 +26,8 @@ from distributed import (
 
 from torch.nn.modules.utils import consume_prefix_in_state_dict_if_present
 
-from models.swin_transformer_v2 import SwinTransformerV2, PerceptualLoss
+from models.swin_transformer_v2 import SwinTransformerV2
+from loss import build_loss, weighted_mse, PerceptualLoss
 
 torch.backends.cudnn.allow_tf32 = False  # default is true
 torch.backends.cuda.matmul.allow_tf32 = True  # default is false
@@ -181,32 +182,17 @@ class trainer:
             1, len(self.train_dataloader) // 4
         )  # frequency of printing the details
         # Choose variables for loss calculations
+        self.num_forcing = config.get("num_forcing", 0)
+        self.criterion, self.loss_params = build_loss(config, self.device)
+        # validation metric (weighted MSE) — prognostic variables only
+        num_prognostic = len(config["out_variables"]) - self.num_forcing
         if "loss_weights" in config:
-            self.weight = torch.tensor(config["loss_weights"], device=self.device)
-            self.num_forcing = (
-                len(config["loss_weights"])
-                - np.nonzero(config["loss_weights"])[0][-1]
-                - 1
-            )  # number of forcing variables at the end
+            val_w = config["loss_weights"] + [0.0] * self.num_forcing
+            self._val_weight = torch.tensor(val_w, device=self.device)
         else:
-            self.weight = torch.tensor(
-                [1] + [0] * (len(config["out_variables"]) - 1), device=self.device
+            self._val_weight = torch.tensor(
+                [1.0] * num_prognostic + [0.0] * self.num_forcing, device=self.device
             )
-            self.num_forcing = len(config["out_variables"]) - 1
-        self.loss_step_decay = None
-        if "loss_step_decay" in config:
-            self.loss_step_decay = torch.tensor(
-                [config["loss_step_decay"] ** i for i in range(config["steps"])],
-                device=self.device,
-            )
-        if self.config["loss"] == "l1_per_var":
-            self.criterion = nn.L1Loss(reduction="none")
-        if self.config["loss"] == "l1":
-            self.criterion = nn.L1Loss()
-        if self.config["loss"] == "wmse":
-            self.criterion = self.weighted_mse
-        if self.config["loss"] == "wmae":
-            self.criterion = self.weighted_mae
         # save learning rates that need to scaled with effective batch size
         self.base_lr = self.config["parameters"]["base_lr"]
         self.warmup_lr = self.config["parameters"]["warmup_lr"]
@@ -310,20 +296,6 @@ class trainer:
             print(f"Printing model summary takes {elapsed:.3f}s")
         return model
 
-    def weighted_mse(self, output, target):
-        weight = self.weight[None, :, None, None]
-        wmse = (weight * (output - target) ** 2).mean()
-        return wmse
-
-    def weighted_mae(self, output, target):
-        weight = self.weight[None, :, None, None]  # variable dimension
-        if self.loss_step_decay is not None:
-            dfactor = self.loss_step_decay[:, None, None, None]  # time dimension
-            wmae = (dfactor * weight * torch.abs(output - target)).mean()
-        else:
-            wmae = (weight * torch.abs(output - target)).mean()
-        return wmae
-
     def train(self):
         if self.config["wandblogger"]:
             if (
@@ -366,13 +338,26 @@ class trainer:
         if self.config["wandblogger"] and not self.conn.isdistributed:
             # track gradients
             wandb.watch(self.model)
+        param_groups = [
+            {
+                "params": list(self.model.parameters()),
+                "lr": self.config["parameters"]["base_lr"],
+                "weight_decay": self.config["parameters"]["weight_decay"],
+            },
+        ]
+        if self.loss_params is not None:
+            param_groups.append(
+                {
+                    "params": [self.loss_params],
+                    "lr": 1e-2,  # much higher LR for scalar uncertainty params
+                    "weight_decay": 0.0,  # no decay — let them move freely
+                },
+            )
         self.optimizer = optim.AdamW(
-            self.model.parameters(),
-            lr=self.config["parameters"]["base_lr"],
+            param_groups,
             amsgrad=False,
             betas=(0.9, 0.999),
             eps=1e-14,
-            weight_decay=self.config["parameters"]["weight_decay"],
             fused=True,
         )
         self.lr_scheduler = build_scheduler(
@@ -426,6 +411,7 @@ class trainer:
                     "train_centers": self.train_dataloader.dataset.centers,
                     "train_scales": self.train_dataloader.dataset.scales,
                     "train_nonzeromins": self.train_dataloader.dataset.nonzeromins,
+                    "loss_params": self.loss_params.detach().cpu() if self.loss_params is not None else None,
                 }
                 self.save_checkpoint(
                     state, is_best, filepath=self.config["checkpoint_path"]
@@ -476,7 +462,18 @@ class trainer:
         else:
             self.model.module.load_state_dict(state["model_state"])
         if not modelonly:
-            self.optimizer.load_state_dict(state["optimizer_state"])
+            # Handle optimizer state dict that may have fewer parameters
+            # (e.g. checkpoints saved before adding learnable loss params)
+            saved_opt = state["optimizer_state"]
+            try:
+                self.optimizer.load_state_dict(saved_opt)
+            except (ValueError, RuntimeError) as e:
+                if ismain():
+                    print(
+                        "Warning: cannot restore optimizer state (%s). "
+                        "Optimizer starts fresh." % e
+                    )
+            
             self.current_epoch = state["epoch"]
         if "train_centers" in state and "train_scales" in state:
             if hasattr(self, "train_dataloader"):
@@ -500,6 +497,18 @@ class trainer:
                 self.val_dataloader.dataset.set_nonzeromins(state["train_nonzeromins"])
             if hasattr(self, "test_dataloader"):
                 self.test_dataloader.dataset.set_nonzeromins(state["train_nonzeromins"])
+        if "loss_params" in state and self.loss_params is not None:
+            saved_lp = state["loss_params"]
+            # Handle old checkpoint format where loss_params was a list
+            if isinstance(saved_lp, list):
+                saved_lp = saved_lp[0] if saved_lp else None
+            if saved_lp is not None and saved_lp.shape == self.loss_params.shape:
+                self.loss_params.data.copy_(saved_lp.to(self.loss_params.device))
+            else:
+                if ismain():
+                    print("Warning: loss_params shape mismatch; resetting learned weights.")
+                if self.loss_params in self.optimizer.state:
+                    del self.optimizer.state[self.loss_params]
 
     def train_one_epoch(self, epoch):
         tr_time = 0
@@ -533,7 +542,15 @@ class trainer:
                                 kvar < 0.5 * scaled_threshold, -center / scale, kvar
                             )
                             output[..., k, :, :] = kvar
-                loss = loss + self.criterion(output, target[:, j : j + 1])
+                loss_scalar, per_var = self.criterion(output, target[:, j : j + 1])
+                loss = loss + loss_scalar
+                if ismain() and (i == 0 or (i + 1) % self.print_rate == 0):
+                    if i == 0:
+                        # Full table at first step of each epoch
+                        weights_arr = torch.exp(-self.loss_params).detach() if self.loss_params is not None else None
+                        print(_format_var_table(
+                            self.config["out_variables"], per_var, weights=weights_arr
+                        ))
                 input = torch.cat(
                     (input[:, 1:], input[:, 0:1]), dim=1
                 )  # shift the input
@@ -551,17 +568,6 @@ class trainer:
                         * self.config["perceptual_loss"]
                     )
             loss = loss / steps
-            if loss.dim() != 0:
-                loss = torch.mean(loss, dim=(0, 1, 3, 4))  # loss per variable
-                if ismain() and (i == 0 or (i + 1) % self.print_rate == 0):
-                    print(
-                        "        [%d, %5d] | train loss per variable:"
-                        % (epoch + 1, i + 1)
-                        + "".join((" %1.2e " % x) for x in loss.detach().cpu().numpy())
-                    )
-                loss = torch.mean(
-                    loss[: -self.num_forcing]
-                )  # exclude forcing variables
             if self.ploss_model is not None:
                 loss = loss + ploss
             loss.backward()
@@ -570,6 +576,11 @@ class trainer:
             tr_end = timeit.default_timer()
             tr_time += tr_end - tr_start
             if ismain() and (i == 0 or (i + 1) % self.print_rate == 0):
+                wt_info = ""
+                if self.loss_params is not None:
+                    wt = torch.exp(-self.loss_params).detach()
+                    wt_info = "  wt:[%.2e,%.2e]" % (wt.min().item(), wt.max().item())
+                step_w = len(str(len(self.train_dataloader)))
                 print(
                     "        [%d, %5d] | train loss: %1.2e | lr: %.3e"
                     % (
@@ -581,6 +592,9 @@ class trainer:
                 )
             if hasattr(self, "lr_scheduler"):
                 self.lr_scheduler.step_update(epoch * len(self.train_dataloader) + i)
+                # Restore fixed LR for loss params (scheduler overwrites all groups)
+                if self.loss_params is not None and len(self.optimizer.param_groups) > 1:
+                    self.optimizer.param_groups[-1]["lr"] = 1e-2
         logs = {"loss": np.mean(tr_loss)}
         if ismain():
             print(
@@ -605,7 +619,7 @@ class trainer:
                 if self.masks is not None:
                     target = target * self.masks[: target.shape[-3]]
                 loss = 0
-                weighted_mse = 0
+                wmse_accum = 0
                 for j in range(steps):  # multistep rollout
                     output = self.model(input)
                     if self.masks is not None:
@@ -627,9 +641,10 @@ class trainer:
                                     kvar < 0.5 * scaled_threshold, -center / scale, kvar
                                 )
                                 output[..., k, :, :] = kvar
-                    loss = loss + self.criterion(output, target[:, j : j + 1])
-                    weighted_mse = weighted_mse + self.weighted_mse(
-                        output, target[:, j : j + 1]
+                    loss_scalar, per_var = self.criterion(output, target[:, j : j + 1])
+                    loss = loss + loss_scalar
+                    wmse_accum = wmse_accum + weighted_mse(
+                        output, target[:, j : j + 1], self._val_weight
                     )
                     input = torch.cat(
                         (input[:, 1:], input[:, 0:1]), dim=1
@@ -648,27 +663,19 @@ class trainer:
                             * self.config["perceptual_loss"]
                         )
                 loss = loss / steps
-                weighted_mse = weighted_mse / steps
+                wmse_accum = wmse_accum / steps
                 if self.ploss_model is not None:
-                    scalar_loss = torch.mean(loss) + ploss
-                else:
-                    scalar_loss = torch.mean(loss)
-                val_loss.append(scalar_loss.item())
-                val_wmse.append(weighted_mse.item())
+                    loss = loss + ploss
+                val_loss.append(loss.item())
+                val_wmse.append(wmse_accum.item())
                 val_end = timeit.default_timer()
                 val_time += val_end - val_start
                 if ismain() and (i == 0 or (i + 1) % self.print_rate == 0):
-                    if loss.dim() == 0:  # scalar
-                        print(
-                            "        [%d, %5d] |   val loss: %1.2e"
-                            % (epoch + 1, i + 1, loss.item())
-                        )
-                    else:
-                        loss = torch.mean(loss, dim=(0, 1, 3, 4))  # loss per variable
-                        print(
-                            "        [%d, %5d] |   val loss:" % (epoch + 1, i + 1)
-                            + "".join((" %1.2e " % x) for x in loss.cpu().numpy())
-                        )
+                    print(
+                        "        [%d, %5d] |   val loss: %1.2e |   val loss per variable:"
+                        % (epoch + 1, i + 1, loss.item())
+                        + "".join((" %1.2e " % x) for x in per_var.cpu().numpy())
+                    )
         logs = {"val_loss": np.mean(val_loss), "val_wmse": np.mean(val_wmse)}
         if ismain():
             print(

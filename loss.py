@@ -1,0 +1,125 @@
+import torch
+import torch.nn as nn
+import numpy as np
+
+
+def build_loss(config, device):
+    """
+    Build the primary loss function from config.
+
+    The last ``num_forcing`` output variables are forcing (static/external)
+    and are excluded from the loss.  ``loss_weights``, when provided, should
+    have length equal to the number of *prognostic* variables (total minus
+    forcing).
+
+    When ``uncertainty_loss`` is enabled, the loss combines prior weights
+    (``loss_weights``) with learnable log-variance scaling.  The prior weights
+    scale the entire per-variable loss (data term + regularizer), so they
+    control gradient priority without shifting the learned variance equilibrium.
+
+    Returns:
+        criterion:   callable(output, target) -> (scalar_loss, per_var_loss_detached)
+        log_vars:    nn.Parameter or None – learnable log-variance per prognostic
+                     variable (non-None only when ``uncertainty_loss`` is enabled)
+    """
+    num_out = len(config["out_variables"])
+    num_forcing = config.get("num_forcing", 0)
+    num_prognostic = num_out - num_forcing
+
+    if "loss_weights" in config:
+        weights = torch.tensor(config["loss_weights"], device=device)
+        assert len(weights) == num_prognostic, (
+            f"loss_weights length ({len(weights)}) must equal "
+            f"num_prognostic ({num_prognostic} = {num_out} - {num_forcing})"
+        )
+    else:
+        weights = torch.ones(num_prognostic, device=device)
+
+    step_decay = None
+    if "loss_step_decay" in config:
+        step_decay = torch.tensor(
+            [config["loss_step_decay"] ** i for i in range(config["steps"])],
+            device=device,
+        )
+
+    uncertainty = config.get("uncertainty_loss", False)
+    log_vars = None
+
+    if uncertainty:
+        log_vars = nn.Parameter(torch.zeros(num_prognostic, device=device))
+
+    loss_type = config["loss"]
+    is_custom = loss_type in ("wmae", "wmse")
+
+    if is_custom:
+        def base_error(output, target):
+            if loss_type == "wmae":
+                return torch.abs(output - target)
+            else:
+                return torch.square(output - target)
+
+        def criterion(output, target):
+            err = base_error(output, target)
+
+            if step_decay is not None:
+                err = err * step_decay[:, None, None, None]
+
+            # Per-variable loss for all variables: [C]
+            per_var = err.mean(dim=(0, 1, 3, 4))
+            # Only prognostic variables contribute to the scalar loss
+            prog_per_var = per_var[:num_prognostic]
+
+            if uncertainty:
+                precision = torch.exp(-log_vars)
+                if loss_type == "wmse":
+                    # Gaussian likelihood: 0.5 * (1/σ²) * err² + 0.5 * log(σ²)
+                    # Prior weights scale the entire term to preserve
+                    # the learned variance equilibrium (exp(s_i) = MSE_i).
+                    scalar = (weights * (0.5 * precision * prog_per_var + 0.5 * log_vars)).mean()
+                else:
+                    # Laplacian likelihood (MAE): (1/b) * |err| + log(b)
+                    scalar = (weights * (precision * prog_per_var + log_vars)).mean()
+            else:
+                scalar = (weights * prog_per_var).sum()
+
+            return scalar, per_var.detach()
+    else:
+        # PyTorch built-in loss (e.g., "HuberLoss", "SmoothL1Loss")
+        loss_fn = getattr(nn, loss_type)(reduction="none")
+        log_vars = None  # no learnable params for built-in losses
+
+        def criterion(output, target):
+            err = loss_fn(output, target)
+
+            if step_decay is not None:
+                err = err * step_decay[:, None, None, None]
+
+            per_var = err.mean(dim=(0, 1, 3, 4))
+            prog_per_var = per_var[:num_prognostic]
+            scalar = prog_per_var.mean()
+
+            return scalar, per_var.detach()
+
+    return criterion, log_vars
+
+
+def weighted_mse(output, target, weights):
+    """Weighted MSE across variables. weights: [C] tensor."""
+    w = weights[None, :, None, None]
+    return (w * torch.square(output - target)).mean()
+
+
+class PerceptualLoss(nn.Module):
+    def __init__(self, num_layers, features, criterion):
+        super().__init__()
+        self.num_layers = num_layers
+        self.features = features
+        self.criterion = criterion
+
+    def forward(self, pred, target):
+        loss = 0.0
+        _, pfeatures = self.features(pred)
+        _, tfeatures = self.features(target)
+        for pf, tf in zip(pfeatures, tfeatures):
+            loss = loss + self.criterion(pf, tf)
+        return loss

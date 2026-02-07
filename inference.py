@@ -13,6 +13,7 @@ import xarray as xr
 # from swin_transformer_v2 import SwinTransformerV2
 from dataloader import get_dataloaders
 from models.swin_transformer_v2 import SwinTransformerV2
+from loss import build_loss
 
 torch.manual_seed(10)  # for reproducibility
 from train import trainer
@@ -128,32 +129,17 @@ class inference(trainer):
             "to ",
             self.test_dataloader.dataset.dates[-1].astype("datetime64[h]"),
         )
+        self.num_forcing = config.get("num_forcing", 0)
+        self.criterion, self.loss_params = build_loss(config, self.device)
+        # validation metric (weighted MSE) — prognostic variables only
+        num_prognostic = len(config["out_variables"]) - self.num_forcing
         if "loss_weights" in config:
-            self.weight = torch.tensor(config["loss_weights"], device=self.device)
-            self.num_forcing = (
-                len(config["loss_weights"])
-                - np.nonzero(config["loss_weights"])[0][-1]
-                - 1
-            )  # number of forcing variables at the end
+            val_w = config["loss_weights"] + [0.0] * self.num_forcing
+            self._val_weight = torch.tensor(val_w, device=self.device)
         else:
-            self.weight = torch.tensor(
-                [1] + [0] * (len(config["out_variables"]) - 1), device=self.device
+            self._val_weight = torch.tensor(
+                [1.0] * num_prognostic + [0.0] * self.num_forcing, device=self.device
             )
-            self.num_forcing = len(config["out_variables"]) - 1
-        self.loss_step_decay = None
-        if "loss_step_decay" in config:
-            self.loss_step_decay = torch.tensor(
-                [config["loss_step_decay"] ** i for i in range(config["steps"])],
-                device=self.device,
-            )
-        if self.config["loss"] == "l1_per_var":
-            self.criterion = nn.L1Loss(reduction="none")
-        if self.config["loss"] == "l1":
-            self.criterion = nn.L1Loss()
-        if self.config["loss"] == "wmse":
-            self.criterion = self.weighted_mse
-        if self.config["loss"] == "wmae":
-            self.criterion = self.weighted_mae
         self.model = self.get_model()
         self.restore_checkpoint(
             load_best=True, filepath=self.config["outdir"], modelonly=True
