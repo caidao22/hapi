@@ -395,6 +395,8 @@ class trainer:
         if self.config["wandblogger"] and not self.conn.isdistributed:
             # track gradients
             wandb.watch(self.model)
+        # All parameters (model + uncertainty log-variances) share the same optimizer and learning-rate schedule.
+        # We use two param groups only to disable weight_decay on log_vars.
         param_groups = [
             {
                 "params": list(self.model.parameters()),
@@ -406,8 +408,8 @@ class trainer:
             param_groups.append(
                 {
                     "params": [self.loss_params],
-                    "lr": 1e-3,  # higher LR for scalar uncertainty params
-                    "weight_decay": 0.0,  # no decay — let them move freely
+                    "lr": self.config["parameters"]["base_lr"],
+                    "weight_decay": 0.0,
                 },
             )
         self.optimizer = optim.AdamW(
@@ -645,9 +647,6 @@ class trainer:
                 )
             if hasattr(self, "lr_scheduler"):
                 self.lr_scheduler.step_update(epoch * len(self.train_dataloader) + i)
-                # Restore fixed LR for loss params (scheduler overwrites all groups)
-                if self.loss_params is not None and len(self.optimizer.param_groups) > 1:
-                    self.optimizer.param_groups[-1]["lr"] = 1e-3
         logs = {"loss": np.mean(tr_loss)}
         if ismain():
             print(
