@@ -129,16 +129,16 @@ class inference(trainer):
             "to ",
             self.test_dataloader.dataset.dates[-1].astype("datetime64[h]"),
         )
-        self.num_forcing = config.get("num_forcing", 0)
+        self.num_static = config.get("num_static", 0)
         self.criterion, self.loss_params = build_loss(config, self.device)
         # validation metric (weighted MSE) — prognostic variables only
-        num_prognostic = len(config["out_variables"]) - self.num_forcing
-        if "loss_weights" in config:
-            val_w = config["loss_weights"] + [0.0] * self.num_forcing
+        num_prognostic = len(config["out_variables"]) - self.num_static
+        if "prior_weights" in config:
+            val_w = config["prior_weights"] + [0.0] * self.num_static
             self._val_weight = torch.tensor(val_w, device=self.device)
         else:
             self._val_weight = torch.tensor(
-                [1.0] * num_prognostic + [0.0] * self.num_forcing, device=self.device
+                [1.0] * num_prognostic + [0.0] * self.num_static, device=self.device
             )
         self.model = self.get_model()
         self.restore_checkpoint(
@@ -165,7 +165,7 @@ class inference(trainer):
                     if (
                         self.test_dataloader.dataset.nonzeromins is not None
                     ):  # denoising
-                        for k in range(output.shape[-3] - self.num_forcing):
+                        for k in range(output.shape[-3] - self.num_static):
                             nzmin, center, scale = (
                                 self.test_dataloader.dataset.nonzeromins[k].to(
                                     self.device
@@ -183,9 +183,9 @@ class inference(trainer):
                     input = torch.cat(
                         (input[:, 1:], input[:, 0:1]), dim=1
                     )  # shift the input
-                    input[:, -1, : output.shape[-3] - self.num_forcing] = output[
-                        :, 0, : output.shape[-3] - self.num_forcing
-                    ]  # exclude forcing variable, which are assumed to be the last variables
+                    input[:, -1, : output.shape[-3] - self.num_static] = output[
+                        :, 0, : output.shape[-3] - self.num_static
+                    ]  # exclude static variables, which are assumed to be the last variables
                 pred_list.append(output[:, -1, 0, :, :])  # get only the last one
                 target_list.append(target[:, -1, 0, :, :])
                 idx_list.append(index[:, -1])  # get only the last one

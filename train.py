@@ -227,16 +227,16 @@ class trainer:
             1, len(self.train_dataloader) // 4
         )  # frequency of printing the details
         # Choose variables for loss calculations
-        self.num_forcing = config.get("num_forcing", 0)
+        self.num_static = config.get("num_static", 0)
         self.criterion, self.loss_params = build_loss(config, self.device)
         # validation metric (weighted MSE) — prognostic variables only
-        num_prognostic = len(config["out_variables"]) - self.num_forcing
-        if "loss_weights" in config:
-            val_w = config["loss_weights"] + [0.0] * self.num_forcing
+        num_prognostic = len(config["out_variables"]) - self.num_static
+        if "prior_weights" in config:
+            val_w = config["prior_weights"] + [0.0] * self.num_static
             self._val_weight = torch.tensor(val_w, device=self.device)
         else:
             self._val_weight = torch.tensor(
-                [1.0] * num_prognostic + [0.0] * self.num_forcing, device=self.device
+                [1.0] * num_prognostic + [0.0] * self.num_static, device=self.device
             )
         # save learning rates that need to scaled with effective batch size
         self.base_lr = self.config["parameters"]["base_lr"]
@@ -572,7 +572,7 @@ class trainer:
                     output = output * self.masks[: output.shape[-3]]
                 if self.train_dataloader.dataset.nonzeromins is not None:
                     # denoising
-                    for k in range(output.shape[-3] - self.num_forcing):
+                    for k in range(output.shape[-3] - self.num_static):
                         nzmin, center, scale = (
                             self.train_dataloader.dataset.nonzeromins[k].to(
                                 self.device
@@ -592,18 +592,18 @@ class trainer:
                 if ismain() and (i == 0 or (i + 1) % self.print_rate == 0):
                     if i == 0:
                         # Full table at first step of each epoch
-                        prior_wt = torch.tensor(self.config["loss_weights"]) if "loss_weights" in self.config else None
+                        prior_wt = torch.tensor(self.config["prior_weights"]) if "prior_weights" in self.config else None
                         unc_wt = torch.exp(-self.loss_params).detach() if self.loss_params is not None else None
-                        print(_format_var_table(
+                        print('\n' + _format_var_table(
                             self.config["out_variables"], per_var,
                             prior_wt=prior_wt, unc_wt=unc_wt,
                         ))
                 input = torch.cat(
                     (input[:, 1:], input[:, 0:1]), dim=1
                 )  # shift the input
-                input[:, -1, : output.shape[-3] - self.num_forcing] = output[
-                    :, 0, : output.shape[-3] - self.num_forcing
-                ]  # exclude forcing variable, which are assumed to be the last variables
+                input[:, -1, : output.shape[-3] - self.num_static] = output[
+                    :, 0, : output.shape[-3] - self.num_static
+                ]  # exclude static variables, which are assumed to be the last variables
                 if self.ploss_model is not None:
                     ploss = 0.0
                     input_target = torch.cat(
@@ -671,7 +671,7 @@ class trainer:
                         output = output * self.masks[: output.shape[-3]]
                     if self.train_dataloader.dataset.nonzeromins is not None:
                         # denoising
-                        for k in range(output.shape[-3] - self.num_forcing):
+                        for k in range(output.shape[-3] - self.num_static):
                             nzmin, center, scale = (
                                 self.val_dataloader.dataset.nonzeromins[k].to(
                                     self.device
@@ -694,9 +694,9 @@ class trainer:
                     input = torch.cat(
                         (input[:, 1:], input[:, 0:1]), dim=1
                     )  # shift the input
-                    input[:, -1, : output.shape[-3] - self.num_forcing] = output[
-                        :, 0, : output.shape[-3] - self.num_forcing
-                    ]  # exclude forcing variable, which are assumed to be the last variables
+                    input[:, -1, : output.shape[-3] - self.num_static] = output[
+                        :, 0, : output.shape[-3] - self.num_static
+                    ]  # exclude static variables, which are assumed to be the last variables
                     if self.ploss_model is not None:
                         ploss = 0.0
                         input_target = torch.cat(
@@ -718,8 +718,8 @@ class trainer:
                 if ismain() and (i == 0 or (i + 1) % self.print_rate == 0):
                     if i == 0:
                         # Full table at first validation step
-                        prior_wt = torch.tensor(self.config["loss_weights"]) if "loss_weights" in self.config else None
-                        print(_format_var_table(
+                        prior_wt = torch.tensor(self.config["prior_weights"]) if "prior_weights" in self.config else None
+                        print('\n' + _format_var_table(
                             self.config["out_variables"], per_var,
                             prior_wt=prior_wt,
                         ))

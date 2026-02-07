@@ -7,13 +7,13 @@ def build_loss(config, device):
     """
     Build the primary loss function from config.
 
-    The last ``num_forcing`` output variables are forcing (static/external)
-    and are excluded from the loss.  ``loss_weights``, when provided, should
-    have length equal to the number of *prognostic* variables (total minus
-    forcing).
+    The last ``num_static`` output variables are static (e.g. DEM, upstream
+    area) and are excluded from the loss.  ``prior_weights``, when provided,
+    should have length equal to the number of *prognostic* variables (total
+    minus static).
 
     When ``uncertainty_loss`` is enabled, the loss combines prior weights
-    (``loss_weights``) with learnable log-variance scaling.  The prior weights
+    (``prior_weights``) with learnable log-variance scaling.  The prior weights
     scale the entire per-variable loss (data term + regularizer), so they
     control gradient priority without shifting the learned variance equilibrium.
 
@@ -23,14 +23,14 @@ def build_loss(config, device):
                      variable (non-None only when ``uncertainty_loss`` is enabled)
     """
     num_out = len(config["out_variables"])
-    num_forcing = config.get("num_forcing", 0)
-    num_prognostic = num_out - num_forcing
+    num_static = config.get("num_static", 0)
+    num_prognostic = num_out - num_static
 
-    if "loss_weights" in config:
-        weights = torch.tensor(config["loss_weights"], device=device)
+    if "prior_weights" in config:
+        weights = torch.tensor(config["prior_weights"], device=device)
         assert len(weights) == num_prognostic, (
-            f"loss_weights length ({len(weights)}) must equal "
-            f"num_prognostic ({num_prognostic} = {num_out} - {num_forcing})"
+            f"prior_weights length ({len(weights)}) must equal "
+            f"num_prognostic ({num_prognostic} = {num_out} - {num_static})"
         )
     else:
         weights = torch.ones(num_prognostic, device=device)

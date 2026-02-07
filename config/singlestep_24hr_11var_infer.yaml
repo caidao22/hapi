@@ -14,8 +14,8 @@
   no_validation: false
   loss: wmae # wmae, wmse, or any PyTorch nn loss (e.g., MSELoss, L1Loss, HuberLoss, SmoothL1Loss)
   #### Optional ####
-  num_forcing: 1
-  loss_weights: [1.0, 0.14, 50, 0.04, 0.17, 0.14, 250, 0.04, 0.04, 0.04] # only affect wmae and wmse
+  num_static: 1
+  prior_weights: [1.0, 0.14, 50, 0.04, 0.17, 0.14, 250, 0.04, 0.04, 0.04] # only affect wmae and wmse
   custom_norm: ['log1p', 'std', 'minmax', 'na', 'std', 'std', 'na', 'std', 'std', 'std', 'std']
   history_size: 2
   #### Model parameters ####
