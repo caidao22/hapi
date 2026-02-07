@@ -35,6 +35,51 @@ torch.backends.cuda.matmul.allow_tf32 = True  # default is false
 print_summary = True
 
 
+def _format_var_table(var_names, per_var_losses, prior_wt=None, unc_wt=None, indent=8):
+    """Return a formatted vertical table of per-variable losses and weights.
+
+    Args:
+        var_names:      list of variable names (all output variables).
+        per_var_losses: per-variable loss values (all output variables).
+        prior_wt:       prior weights from config (prognostic variables only), or None.
+        unc_wt:         learned uncertainty weights, i.e. exp(-log_vars)
+                        (prognostic variables only), or None.
+        indent:         number of leading spaces for centering.
+    """
+    losses = per_var_losses.cpu().numpy() if hasattr(per_var_losses, 'cpu') else per_var_losses
+    p_vals = None
+    if prior_wt is not None:
+        p_vals = prior_wt.detach().cpu().numpy() if hasattr(prior_wt, 'cpu') else prior_wt
+    u_vals = None
+    if unc_wt is not None:
+        u_vals = unc_wt.detach().cpu().numpy() if hasattr(unc_wt, 'cpu') else unc_wt
+
+    name_w = max(len(n) for n in var_names)
+    pad = ' ' * indent
+
+    # Build header
+    header = f"{pad}{'Variable':<{name_w}}  {'Per-Var Loss':>12}"
+    sep_parts = [pad + '─' * name_w, '─' * 12]
+    if p_vals is not None:
+        header += f"  {'Prior Wt':>12}"
+        sep_parts.append('─' * 12)
+    if u_vals is not None:
+        header += f"  {'Unc. Wt':>12}"
+        sep_parts.append('─' * 12)
+    sep = '  '.join(sep_parts)
+
+    lines = [header, sep]
+    for i, (name, loss) in enumerate(zip(var_names, losses)):
+        row = f"{pad}{name:<{name_w}}  {loss:>12.2e}"
+        if p_vals is not None:
+            row += f"  {p_vals[i]:>12.2e}" if i < len(p_vals) else f"  {'':>12}"
+        if u_vals is not None:
+            row += f"  {u_vals[i]:>12.2e}" if i < len(u_vals) else f"  {'':>12}"
+        lines.append(row)
+    lines.append(sep)
+    return '\n'.join(lines)
+
+
 class trainer:
     def __init__(self, config, args, data_percentage_range=(0, 100)):
         """
@@ -349,7 +394,7 @@ class trainer:
             param_groups.append(
                 {
                     "params": [self.loss_params],
-                    "lr": 1e-2,  # much higher LR for scalar uncertainty params
+                    "lr": 1e-3,  # higher LR for scalar uncertainty params
                     "weight_decay": 0.0,  # no decay — let them move freely
                 },
             )
@@ -547,9 +592,11 @@ class trainer:
                 if ismain() and (i == 0 or (i + 1) % self.print_rate == 0):
                     if i == 0:
                         # Full table at first step of each epoch
-                        weights_arr = torch.exp(-self.loss_params).detach() if self.loss_params is not None else None
+                        prior_wt = torch.tensor(self.config["loss_weights"]) if "loss_weights" in self.config else None
+                        unc_wt = torch.exp(-self.loss_params).detach() if self.loss_params is not None else None
                         print(_format_var_table(
-                            self.config["out_variables"], per_var, weights=weights_arr
+                            self.config["out_variables"], per_var,
+                            prior_wt=prior_wt, unc_wt=unc_wt,
                         ))
                 input = torch.cat(
                     (input[:, 1:], input[:, 0:1]), dim=1
@@ -579,31 +626,29 @@ class trainer:
                 wt_info = ""
                 if self.loss_params is not None:
                     wt = torch.exp(-self.loss_params).detach()
-                    wt_info = "  wt:[%.2e,%.2e]" % (wt.min().item(), wt.max().item())
+                    wt_info = "  unc_wt:[%.2e,%.2e]" % (wt.min().item(), wt.max().item())
                 step_w = len(str(len(self.train_dataloader)))
                 print(
-                    "        [%d, %5d] | train loss: %1.2e | lr: %.3e"
+                    "  [%5d/%*d]  loss: %.2e  lr: %.2e%s"
                     % (
                         epoch + 1,
+                        step_w,
                         i + 1,
                         loss.item(),
                         self.optimizer.param_groups[0]["lr"],
+                        wt_info,
                     )
                 )
             if hasattr(self, "lr_scheduler"):
                 self.lr_scheduler.step_update(epoch * len(self.train_dataloader) + i)
                 # Restore fixed LR for loss params (scheduler overwrites all groups)
                 if self.loss_params is not None and len(self.optimizer.param_groups) > 1:
-                    self.optimizer.param_groups[-1]["lr"] = 1e-2
+                    self.optimizer.param_groups[-1]["lr"] = 1e-3
         logs = {"loss": np.mean(tr_loss)}
         if ismain():
             print(
-                "    [Main node] Train Epoch:    %5d | time: %8.3fs | avg loss: %1.2e"
-                % (
-                    epoch + 1,
-                    tr_time,
-                    np.mean(tr_loss),
-                )
+                "── Train Epoch %5d  │  time: %7.1fs  │  avg loss: %.2e"
+                % (epoch + 1, tr_time, np.mean(tr_loss))
             )
         return tr_time, logs
 
@@ -671,15 +716,22 @@ class trainer:
                 val_end = timeit.default_timer()
                 val_time += val_end - val_start
                 if ismain() and (i == 0 or (i + 1) % self.print_rate == 0):
+                    if i == 0:
+                        # Full table at first validation step
+                        prior_wt = torch.tensor(self.config["loss_weights"]) if "loss_weights" in self.config else None
+                        print(_format_var_table(
+                            self.config["out_variables"], per_var,
+                            prior_wt=prior_wt,
+                        ))
+                    step_w = len(str(len(self.val_dataloader)))
                     print(
-                        "        [%d, %5d] |   val loss: %1.2e |   val loss per variable:"
-                        % (epoch + 1, i + 1, loss.item())
-                        + "".join((" %1.2e " % x) for x in per_var.cpu().numpy())
+                        "  [%5d/%*d]  val_loss: %.2e"
+                        % (epoch + 1, step_w, i + 1, loss.item())
                     )
         logs = {"val_loss": np.mean(val_loss), "val_wmse": np.mean(val_wmse)}
         if ismain():
             print(
-                "    [Main node] Validate Epoch: %5d | time: %8.3fs | avg loss: %1.2e | avg wmse: %1.2e"
+                "── Valid Epoch %5d  │  time: %7.1fs  │  avg loss: %.2e  │  avg wmse: %.2e"
                 % (epoch + 1, val_time, np.mean(val_loss), np.mean(val_wmse))
             )
         return val_time, logs
