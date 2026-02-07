@@ -238,6 +238,18 @@ class trainer:
             self._val_weight = torch.tensor(
                 [1.0] * num_prognostic + [0.0] * self.num_static, device=self.device
             )
+        # Precompute denoising thresholds for vectorized application
+        self._denoise_mask = None
+        ds = self.train_dataloader.dataset
+        if ds.nonzeromins is not None:
+            nzmins = ds.nonzeromins[:num_prognostic]
+            centers = ds.centers[:num_prognostic]
+            scales = ds.scales[:num_prognostic]
+            denoise_mask = nzmins > 0
+            if denoise_mask.any():
+                self._denoise_mask = denoise_mask.to(self.device).view(1, 1, -1, 1, 1)
+                self._denoise_threshold = (0.5 * (nzmins - centers) / scales).to(self.device).view(1, 1, -1, 1, 1)
+                self._denoise_fill = (-centers / scales).to(self.device).view(1, 1, -1, 1, 1)
         # save learning rates that need to scaled with effective batch size
         self.base_lr = self.config["parameters"]["base_lr"]
         self.warmup_lr = self.config["parameters"]["warmup_lr"]
@@ -570,23 +582,6 @@ class trainer:
                 output = self.model(input)  # input [B T C H W]
                 if self.masks is not None:
                     output = output * self.masks[: output.shape[-3]]
-                if self.train_dataloader.dataset.nonzeromins is not None:
-                    # denoising
-                    for k in range(output.shape[-3] - self.num_static):
-                        nzmin, center, scale = (
-                            self.train_dataloader.dataset.nonzeromins[k].to(
-                                self.device
-                            ),
-                            self.train_dataloader.dataset.centers[k].to(self.device),
-                            self.train_dataloader.dataset.scales[k].to(self.device),
-                        )
-                        if nzmin > 0:
-                            scaled_threshold = (nzmin - center) / scale
-                            kvar = output[..., k, :, :]
-                            kvar = torch.where(
-                                kvar < 0.5 * scaled_threshold, -center / scale, kvar
-                            )
-                            output[..., k, :, :] = kvar
                 loss_scalar, per_var = self.criterion(output, target[:, j : j + 1])
                 loss = loss + loss_scalar
                 if ismain() and (i == 0 or (i + 1) % self.print_rate == 0):
@@ -598,6 +593,15 @@ class trainer:
                             self.config["out_variables"], per_var,
                             prior_wt=prior_wt, unc_wt=unc_wt,
                         ))
+                # Denoise before feeding back into the next rollout step
+                # (applied after loss so the model gets full gradient signal)
+                if self._denoise_mask is not None:
+                    n_prog = output.shape[-3] - self.num_static
+                    prog = output[..., :n_prog, :, :]
+                    output[..., :n_prog, :, :] = torch.where(
+                        self._denoise_mask & (prog < self._denoise_threshold),
+                        self._denoise_fill, prog
+                    )
                 input = torch.cat(
                     (input[:, 1:], input[:, 0:1]), dim=1
                 )  # shift the input
@@ -669,28 +673,19 @@ class trainer:
                     output = self.model(input)
                     if self.masks is not None:
                         output = output * self.masks[: output.shape[-3]]
-                    if self.train_dataloader.dataset.nonzeromins is not None:
-                        # denoising
-                        for k in range(output.shape[-3] - self.num_static):
-                            nzmin, center, scale = (
-                                self.val_dataloader.dataset.nonzeromins[k].to(
-                                    self.device
-                                ),
-                                self.val_dataloader.dataset.centers[k].to(self.device),
-                                self.val_dataloader.dataset.scales[k].to(self.device),
-                            )
-                            if nzmin > 0:
-                                scaled_threshold = (nzmin - center) / scale
-                                kvar = output[..., k, :, :]
-                                kvar = torch.where(
-                                    kvar < 0.5 * scaled_threshold, -center / scale, kvar
-                                )
-                                output[..., k, :, :] = kvar
                     loss_scalar, per_var = self.criterion(output, target[:, j : j + 1])
                     loss = loss + loss_scalar
                     wmse_accum = wmse_accum + weighted_mse(
                         output, target[:, j : j + 1], self._val_weight
                     )
+                    # Denoise before feeding back into the next rollout step
+                    if self._denoise_mask is not None:
+                        n_prog = output.shape[-3] - self.num_static
+                        prog = output[..., :n_prog, :, :]
+                        output[..., :n_prog, :, :] = torch.where(
+                            self._denoise_mask & (prog < self._denoise_threshold),
+                            self._denoise_fill, prog
+                        )
                     input = torch.cat(
                         (input[:, 1:], input[:, 0:1]), dim=1
                     )  # shift the input
