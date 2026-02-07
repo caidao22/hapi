@@ -11,12 +11,13 @@
   fine_tune: false
   wandblogger: true
   no_validation: false
-  loss: wmae # l1 or wmse or wmae or l1_per_var
+  loss: wmae # wmae, wmse, or any PyTorch nn loss (e.g., MSELoss, L1Loss, HuberLoss, SmoothL1Loss)
   #### Optional ####
   # mmapdir: /scratch
-  # loss_weights: [0.41, 0.51, 86.21, 0.14, 0.49, 0.4, 432.9, 0.16, 0.14, 0.02, 0]
-  # loss_weights: [0.41, 0.51, 8.62, 0.14, 0.49, 0.4, 43.3, 0.16, 0.14, 0.02, 0]
-  loss_weights: [1.0, 0.14, 50, 0.06, 0.17, 0.14, 250, 0.04, 0.04, 0.04, 0]
+  # loss_weights: [0.41, 0.51, 86.21, 0.14, 0.49, 0.4, 432.9, 0.16, 0.14, 0.02]
+  # loss_weights: [0.41, 0.51, 8.62, 0.14, 0.49, 0.4, 43.3, 0.16, 0.14, 0.02]
+  num_forcing: 1
+  loss_weights: [1.0, 0.14, 50, 0.06, 0.17, 0.14, 250, 0.04, 0.04, 0.04]
   custom_norm: ['log1p', 'std', 'minmax', 'std', 'std', 'std', 'minmax', 'std', 'std', 'std', 'std']
   history_size: 2
   #### Model parameters ####
