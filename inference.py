@@ -28,10 +28,16 @@ class inference(trainer):
         self.args = args
         self.conn = DistributedSetup()
         self.device = self.conn.device
+        self.num_static = config.get("num_static", 0)
+        self.num_prognostic = config.get("num_prognostic", len(config["in_variables"]) - self.num_static)
+        self.out_variables = config["in_variables"][:self.num_prognostic]
         load_variables = config["in_variables"]
+        num_dynamic = len(load_variables) - self.num_static
+        dynamic_variables = load_variables[:num_dynamic]
+        static_variables = load_variables[num_dynamic:]
         # load the data array from npy files
         fv = np.load(
-            f"{config['inputdir']}/{load_variables[0]}_{config['step_interval_tag']}_{config['years']}.npy",
+            f"{config['inputdir']}/{dynamic_variables[0]}_{config['step_interval_tag']}_{config['years']}.npy",
             mmap_mode="r",
         )
         # read shape without loading the file
@@ -39,10 +45,22 @@ class inference(trainer):
         self.grid_size = (fvshape[-2], fvshape[-1])
         start_idx, end_idx = [fvshape[0] * i // 100 for i in data_percentage_range]
         fvshape[0] = end_idx - start_idx
+        # Load static fields as 2D (H, W) arrays
+        static_fields = []
+        for var in static_variables:
+            sf = np.load(
+                f"{config['inputdir']}/{var}_{config['step_interval_tag']}_{config['years']}.npy",
+                mmap_mode="r",
+            )
+            # Support both old tiled (T, H, W) and new 2D (H, W) format
+            if sf.ndim == 3:
+                sf = sf[0]
+            static_fields.append(sf)
+        # Load dynamic variables
         if "mmapdir" in config and os.path.isdir(config["mmapdir"]):
             # when using mmap, only one process from each node needs to write into the file
             if islocalmain():
-                for var in load_variables:
+                for var in dynamic_variables:
                     src_file = f"{config['inputdir']}/{var}_{config['step_interval_tag']}_{config['years']}.npy"
                     dst_file = f"{config['mmapdir']}/{var}_{config['step_interval_tag']}_{config['years']}.npy"
                     if not os.path.exists(dst_file):
@@ -57,25 +75,28 @@ class inference(trainer):
             )  # barrier() does not work as expected, using all_reduce as a workaround
             barrier(self.device)
             data_array = []
-            for var in load_variables:
+            for var in dynamic_variables:
                 onevar = np.load(
                     f"{config['mmapdir']}/{var}_{config['step_interval_tag']}_{config['years']}.npy",
                     mmap_mode="r",
                 )
                 data_array.append(onevar[start_idx:end_idx])
         else:
-            data_array = np.empty([len(load_variables), *fvshape], dtype=np.float32)
-            for k, var in enumerate(load_variables):
+            data_array = np.empty([num_dynamic, *fvshape], dtype=np.float32)
+            for k, var in enumerate(dynamic_variables):
                 fv = np.load(
                     f"{config['inputdir']}/{var}_{config['step_interval_tag']}_{config['years']}.npy",
                     mmap_mode="r",
                 )
                 fv = fv[start_idx:end_idx]
                 data_array[k, :] = fv[:]
-                print("done loading", load_variables[k])
+                print("done loading", dynamic_variables[k])
+        # set up mask on every process
         masks = np.empty([len(load_variables), fvshape[-2], fvshape[-1]], dtype=bool)
-        for k in range(len(load_variables)):
+        for k in range(num_dynamic):
             masks[k] = np.all(data_array[k][:] == 0, axis=0)
+        for k, sf in enumerate(static_fields):
+            masks[num_dynamic + k] = (sf == 0)
         masks = np.invert(masks)
         self.masks = torch.from_numpy(masks).to(device=self.device)
         # add meta data
@@ -107,8 +128,8 @@ class inference(trainer):
         _, self.test_dataloader, _, _ = get_dataloaders(
             config["batch_size"],
             data_array,
-            in_channels=[*range(len(config["in_variables"]))],
-            out_channels=[*range(len(config["out_variables"]))],
+            num_prognostic=self.num_prognostic,
+            static_fields=static_fields if self.num_static > 0 else None,
             custom_norm=custom_norm,
             device=self.device,
             # split=(1, 0), # put all data into the train_loader (the first arg returned)
@@ -129,24 +150,19 @@ class inference(trainer):
             "to ",
             self.test_dataloader.dataset.dates[-1].astype("datetime64[h]"),
         )
-        self.num_static = config.get("num_static", 0)
         self.criterion, self.loss_params = build_loss(config, self.device)
         # validation metric (weighted MSE) — prognostic variables only
-        num_prognostic = len(config["out_variables"]) - self.num_static
         if "prior_weights" in config:
-            val_w = config["prior_weights"] + [0.0] * self.num_static
-            self._val_weight = torch.tensor(val_w, device=self.device)
+            self._val_weight = torch.tensor(config["prior_weights"], device=self.device)
         else:
-            self._val_weight = torch.tensor(
-                [1.0] * num_prognostic + [0.0] * self.num_static, device=self.device
-            )
+            self._val_weight = torch.ones(self.num_prognostic, device=self.device)
         # Precompute denoising thresholds for vectorized application
         self._denoise_mask = None
         ds = self.test_dataloader.dataset
         if ds.nonzeromins is not None:
-            nzmins = ds.nonzeromins[:num_prognostic]
-            centers = ds.centers[:num_prognostic]
-            scales = ds.scales[:num_prognostic]
+            nzmins = ds.nonzeromins[:self.num_prognostic]
+            centers = ds.centers[:self.num_prognostic]
+            scales = ds.scales[:self.num_prognostic]
             denoise_mask = nzmins > 0
             if denoise_mask.any():
                 self._denoise_mask = denoise_mask.to(self.device).view(1, 1, -1, 1, 1)
@@ -173,21 +189,17 @@ class inference(trainer):
                 for j in range(self.config["steps"]):  # multistep rollout
                     output = self.model(input)  # input [B T C H W]
                     if self.masks is not None:
-                        output = output * self.masks[: output.shape[-3]]
+                        output = output * self.masks[:self.num_prognostic]
                     # Denoise before feeding back into the next rollout step
                     if self._denoise_mask is not None:
-                        n_prog = output.shape[-3] - self.num_static
-                        prog = output[..., :n_prog, :, :]
-                        output[..., :n_prog, :, :] = torch.where(
-                            self._denoise_mask & (prog < self._denoise_threshold),
-                            self._denoise_fill, prog
+                        output = torch.where(
+                            self._denoise_mask & (output < self._denoise_threshold),
+                            self._denoise_fill, output
                         )
                     input = torch.cat(
                         (input[:, 1:], input[:, 0:1]), dim=1
                     )  # shift the input
-                    input[:, -1, : output.shape[-3] - self.num_static] = output[
-                        :, 0, : output.shape[-3] - self.num_static
-                    ]  # exclude static variables, which are assumed to be the last variables
+                    input[:, -1, :self.num_prognostic] = output[:, 0]
                 pred_list.append(output[:, -1, 0, :, :])  # get only the last one
                 target_list.append(target[:, -1, 0, :, :])
                 idx_list.append(index[:, -1])  # get only the last one

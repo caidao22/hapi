@@ -3,7 +3,7 @@
   step_interval_tag: 1hr # 1hr or 6hr
   batch_size: 128
   in_variables: ['runoff', 'total_precipitation', 'total_evaporation', 'volumetric_soil_water_layer_1', 'surface_solar_radiation_downwards']
-  out_variables: ['runoff', 'total_precipitation', 'total_evaporation', 'volumetric_soil_water_layer_1', 'surface_solar_radiation_downwards']
+  num_prognostic: 5  # output = first N variables from in_variables
   inputdir: ./preprocessed_data
   years: '2005-2023'
   outdir: ./wandb_multivar_1hr

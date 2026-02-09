@@ -61,10 +61,7 @@ def process_dem():
     )
     eps=1e-5
     da = da.sel(longitude=slice(lon_start-eps, lon_end+eps), latitude=slice(lat_start+eps, lat_end-eps))
-    dem_data = np.nan_to_num(da.data)
-    dem_data = np.tile(
-        dem_data, (24 // n * (years * 365 + nleapyears), 1, 1)
-    )  # leap year has 366 days, 2008 is the first leap year in the selected time interval
+    dem_data = np.nan_to_num(da.data)  # (H, W) — static, no time tiling
     np.save(
         f"{folder_path}/dem_{n}hr_{start_year}-{start_year+years-1}.npy",
         dem_data.astype(np.float32),
@@ -80,9 +77,7 @@ def process_uparea():
         longitude=slice(lon_start - eps, lon_end + eps),
         latitude=slice(lat_start + eps, lat_end - eps),
     )  # add small value eps to include the boundary points
-    uparea_data = np.tile(
-        np.nan_to_num(ds["uparea"].data), (24 // n * (years * 365 + nleapyears), 1, 1)
-    )  # leap year has 366 days, 2008 is the first leap year in the selected time interval
+    uparea_data = np.nan_to_num(ds["uparea"].data)  # (H, W) — static, no time tiling
     np.save(
         f"{folder_path}/uparea_{n}hr_{start_year}-{start_year+years-1}.npy",
         uparea_data.astype(np.float32),
@@ -216,8 +211,8 @@ def process_streamflow_variable(varname):
 
 if __name__ == "__main__":
     process_dem()
-    import sys;sys.exit()
     process_uparea()
+    import sys;sys.exit()
     process_meta("runoff")
 
     set_start_method("spawn", force=True)

@@ -3,7 +3,7 @@
   step_interval_tag: 1hr # 1hr or 6hr
   batch_size: 128
   in_variables: ['runoff']
-  out_variables: ['runoff']
+  num_prognostic: 1  # output = first N variables from in_variables
   inputdir: ./preprocessed_data
   years: '2005-2023'
   outdir: ./wandb_univar_1hr

@@ -7,10 +7,9 @@ def build_loss(config, device):
     """
     Build the primary loss function from config.
 
-    The last ``num_static`` output variables are static (e.g. DEM, upstream
-    area) and are excluded from the loss.  ``prior_weights``, when provided,
-    should have length equal to the number of *prognostic* variables (total
-    minus static).
+    All output variables are prognostic (static variables are excluded from
+    the model output).  ``prior_weights``, when provided, should have length
+    equal to ``num_prognostic``.
 
     When ``uncertainty_loss`` is enabled, the loss combines prior weights
     (``prior_weights``) with learnable log-variance scaling.  The prior weights
@@ -22,15 +21,14 @@ def build_loss(config, device):
         log_vars:    nn.Parameter or None – learnable log-variance per prognostic
                      variable (non-None only when ``uncertainty_loss`` is enabled)
     """
-    num_out = len(config["out_variables"])
     num_static = config.get("num_static", 0)
-    num_prognostic = num_out - num_static
+    num_prognostic = config.get("num_prognostic", len(config["in_variables"]) - num_static)
 
     if "prior_weights" in config:
         weights = torch.tensor(config["prior_weights"], device=device)
         assert len(weights) == num_prognostic, (
             f"prior_weights length ({len(weights)}) must equal "
-            f"num_prognostic ({num_prognostic} = {num_out} - {num_static})"
+            f"num_prognostic ({num_prognostic})"
         )
     else:
         weights = torch.ones(num_prognostic, device=device)
@@ -64,10 +62,8 @@ def build_loss(config, device):
             if step_decay is not None:
                 err = err * step_decay[:, None, None, None]
 
-            # Per-variable loss for all variables: [C]
+            # Per-variable loss: [C] (all output variables are prognostic)
             per_var = err.mean(dim=(0, 1, 3, 4))
-            # Only prognostic variables contribute to the scalar loss
-            prog_per_var = per_var[:num_prognostic]
 
             if uncertainty:
                 precision = torch.exp(-log_vars)
@@ -75,12 +71,12 @@ def build_loss(config, device):
                     # Gaussian likelihood: 0.5 * (1/σ²) * err² + 0.5 * log(σ²)
                     # Prior weights scale the entire term to preserve
                     # the learned variance equilibrium (exp(s_i) = MSE_i).
-                    scalar = (weights * (0.5 * precision * prog_per_var + 0.5 * log_vars)).mean()
+                    scalar = (weights * (0.5 * precision * per_var + 0.5 * log_vars)).mean()
                 else:
                     # Laplacian likelihood (MAE): (1/b) * |err| + log(b)
-                    scalar = (weights * (precision * prog_per_var + log_vars)).mean()
+                    scalar = (weights * (precision * per_var + log_vars)).mean()
             else:
-                scalar = (weights * prog_per_var).sum()
+                scalar = (weights * per_var).sum()
 
             return scalar, per_var.detach()
     else:
@@ -95,8 +91,7 @@ def build_loss(config, device):
                 err = err * step_decay[:, None, None, None]
 
             per_var = err.mean(dim=(0, 1, 3, 4))
-            prog_per_var = per_var[:num_prognostic]
-            scalar = prog_per_var.mean()
+            scalar = per_var.mean()
 
             return scalar, per_var.detach()
 
