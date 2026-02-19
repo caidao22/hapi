@@ -44,7 +44,15 @@ def build_loss(config, device):
     log_vars = None
 
     if uncertainty:
-        log_vars = nn.Parameter(torch.zeros(num_prognostic, device=device))
+        init_log_vars = config.get("init_log_vars", None)
+        if init_log_vars is not None:
+            assert len(init_log_vars) == num_prognostic, (
+                f"init_log_vars length ({len(init_log_vars)}) must equal "
+                f"num_prognostic ({num_prognostic})"
+            )
+            log_vars = nn.Parameter(torch.tensor(init_log_vars, device=device, dtype=torch.float32))
+        else:
+            log_vars = nn.Parameter(torch.zeros(num_prognostic, device=device))
 
     loss_type = config["loss"]
     is_custom = loss_type in ("wmae", "wmse")
