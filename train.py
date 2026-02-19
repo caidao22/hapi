@@ -81,13 +81,13 @@ def _format_var_table(var_names, per_var_losses, prior_wt=None, unc_wt=None, ind
 
 
 class trainer:
-    def __init__(self, config, args, data_percentage_range=(0, 100)):
+    def __init__(self, config, args, data_percentage_range=(0, 100), defaultgpu=0):
         """
         data_percentage_range: [0,100] corresponds to all the data; [0,50] the first half; [50, 100] the second half
         """
         self.config = config
         self.args = args
-        self.conn = DistributedSetup()
+        self.conn = DistributedSetup(defaultgpu=defaultgpu)
         self.device = self.conn.device
         self.num_static = config.get("num_static", 0)
         self.num_prognostic = config.get("num_prognostic", len(config["in_variables"]) - self.num_static)
@@ -97,7 +97,7 @@ class trainer:
         dynamic_variables = load_variables[:num_dynamic]
         static_variables = load_variables[num_dynamic:]
         fv = np.load(
-            f"{config['inputdir']}/{dynamic_variables[0]}_{config['step_interval_tag']}_{config['years']}.npy",
+            f"{config['inputdir']}/{dynamic_variables[0]}_{config['step_interval_tag']}_{config['date_range']}.npy",
             mmap_mode="r",
         )
         # read shape without loading the file
@@ -113,7 +113,7 @@ class trainer:
         static_fields = []
         for var in static_variables:
             sf = np.load(
-                f"{config['inputdir']}/{var}_{config['step_interval_tag']}_{config['years']}.npy",
+                f"{config['inputdir']}/{var}_{config['step_interval_tag']}_{config['date_range']}.npy",
                 mmap_mode="r",
             )
             # Support both old tiled (T, H, W) and new 2D (H, W) format
@@ -127,8 +127,8 @@ class trainer:
             # when using mmap, only one process from each node needs to write into the file
             if islocalmain():
                 for var in dynamic_variables:
-                    src_file = f"{config['inputdir']}/{var}_{config['step_interval_tag']}_{config['years']}.npy"
-                    dst_file = f"{config['mmapdir']}/{var}_{config['step_interval_tag']}_{config['years']}.npy"
+                    src_file = f"{config['inputdir']}/{var}_{config['step_interval_tag']}_{config['date_range']}.npy"
+                    dst_file = f"{config['mmapdir']}/{var}_{config['step_interval_tag']}_{config['date_range']}.npy"
                     if not os.path.exists(dst_file):
                         shutil.copy(src_file, dst_file)
                     else:
@@ -148,7 +148,7 @@ class trainer:
             data_array = []
             for var in dynamic_variables:
                 onevar = np.load(
-                    f"{config['mmapdir']}/{var}_{config['step_interval_tag']}_{config['years']}.npy",
+                    f"{config['mmapdir']}/{var}_{config['step_interval_tag']}_{config['date_range']}.npy",
                     mmap_mode="r",
                 )
                 data_array.append(onevar[start_idx:end_idx])
@@ -156,7 +156,7 @@ class trainer:
             data_array = np.empty([num_dynamic, *fvshape], dtype=np.float32)
             for k, var in enumerate(dynamic_variables):
                 fv = np.load(
-                    f"{config['inputdir']}/{var}_{config['step_interval_tag']}_{config['years']}.npy"
+                    f"{config['inputdir']}/{var}_{config['step_interval_tag']}_{config['date_range']}.npy"
                 )
                 fv = fv[start_idx:end_idx]
                 data_array[k, :] = fv[:]
@@ -175,14 +175,8 @@ class trainer:
             print(f"Computing physical masks takes {elapsed:.3f}s.")
 
         # set up normalization method for each variable
-        if "custom_norm" in config and config["custom_norm"]:
-            custom_norm = config["custom_norm"]
-        else:
-            custom_norm = []
-        if "history_size" in config:
-            self.history_size = config["history_size"]
-        else:
-            self.history_size = 2
+        custom_norm = config.get("custom_norm") or []
+        self.history_size = config.get("history_size", 2)
         if ismain():
             tr_start = timeit.default_timer()
 
@@ -249,10 +243,8 @@ class trainer:
         # Choose variables for loss calculations
         self.criterion, self.loss_params = build_loss(config, self.device)
         # validation metric (weighted MSE) — prognostic variables only
-        if "prior_weights" in config:
-            self._val_weight = torch.tensor(config["prior_weights"], device=self.device)
-        else:
-            self._val_weight = torch.ones(self.num_prognostic, device=self.device)
+        pw = config.get("prior_weights")
+        self._val_weight = torch.tensor(pw, device=self.device) if pw else torch.ones(self.num_prognostic, device=self.device)
         # Precompute denoising thresholds for vectorized application
         self._denoise_mask = None
         ds = self.train_dataloader.dataset
@@ -407,7 +399,7 @@ class trainer:
             self.ploss_model = PerceptualLoss(
                 self.model.num_layers - 1, self.model.forward_features, nn.L1Loss()
             ).to(self.device, dtype=torch.get_default_dtype())
-        if self.config["wandblogger"] and not self.conn.isdistributed:
+        if self.config["wandblogger"] and not self.conn.isdistributed and self.config.get("wandb_watch", False):
             # track gradients
             wandb.watch(self.model)
         # All parameters (model + uncertainty log-variances) share the same optimizer and learning-rate schedule.

@@ -5,7 +5,7 @@
   in_variables: ['runoff', 'total_precipitation', 'total_evaporation', 'volumetric_soil_water_layer_1', 'surface_solar_radiation_downwards']
   num_prognostic: 5  # output = first N variables from in_variables
   inputdir: ./preprocessed_data
-  years: '2005-2023'
+  date_range: '2005-2023'
   outdir: ./wandb_multivar_1hr
   hot_start: false
   wandblogger: true

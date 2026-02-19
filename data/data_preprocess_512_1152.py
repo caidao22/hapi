@@ -5,16 +5,37 @@ from tqdm import tqdm
 from multiprocessing import Pool, set_start_method
 import os
 import pandas as pd
+import argparse
 
-folder_path = "/lcrc/project/generative_hydrology/hongzh/5km/"
+parser = argparse.ArgumentParser()
+parser.add_argument("--date_range", type=str, default="2005-2024",
+                    help="Date range: YYYY-YYYY (e.g. 2023-2024) or YYYYMM-YYYYMM (e.g. 202301-202305)")
+parser.add_argument("--output_dir", type=str, default="5km",
+                    help="Subdirectory name under /lcrc/project/generative_hydrology/hongzh/")
+args = parser.parse_args()
+
+# Parse date range — supports YYYY-YYYY or YYYYMM-YYYYMM
+date_start_str, date_end_str = args.date_range.split("-")
+if len(date_start_str) == 4:  # year only, e.g. 2023
+    date_start = pd.Timestamp(f"{date_start_str}-01-01")
+else:  # year+month, e.g. 202301
+    date_start = pd.Timestamp(f"{date_start_str[:4]}-{date_start_str[4:6]}-01")
+if len(date_end_str) == 4:  # year only, e.g. 2024
+    date_end = pd.Timestamp(f"{date_end_str}-12-31")
+else:  # year+month, e.g. 202305
+    date_end = pd.Timestamp(f"{date_end_str[:4]}-{date_end_str[4:6]}-01") + pd.offsets.MonthEnd(0)
+start_year = date_start.year
+end_year = date_end.year
+years_list = list(range(start_year, end_year + 1))
+date_range_label = args.date_range
+
+folder_path = f"/lcrc/project/generative_hydrology/hongzh/{args.output_dir}/"
 if not os.path.exists(folder_path):
     os.makedirs(folder_path)
 #####################
 #  setting parameters
 #####################
 n = 24  # step size in the data
-years = 20  # range of the data
-start_year = 2005
 # US range
 # long [-113, -55] lat [50, 25]
 # Subgrid we select from the GloFAS grid
@@ -45,7 +66,7 @@ def LeapYearsBefore(year):
     return year // 4 - year // 100 + year // 400
 
 
-nleapyears = LeapYearsBefore(start_year + years - 1) - LeapYearsBefore(start_year - 1)
+nleapyears = LeapYearsBefore(end_year) - LeapYearsBefore(start_year - 1)
 
 
 ###################
@@ -63,7 +84,7 @@ def process_dem():
     da = da.sel(longitude=slice(lon_start-eps, lon_end+eps), latitude=slice(lat_start+eps, lat_end-eps))
     dem_data = np.nan_to_num(da.data)  # (H, W) — static, no time tiling
     np.save(
-        f"{folder_path}/dem_{n}hr_{start_year}-{start_year+years-1}.npy",
+        f"{folder_path}/dem_{n}hr_{date_range_label}.npy",
         dem_data.astype(np.float32),
     )
 
@@ -79,7 +100,7 @@ def process_uparea():
     )  # add small value eps to include the boundary points
     uparea_data = np.nan_to_num(ds["uparea"].data)  # (H, W) — static, no time tiling
     np.save(
-        f"{folder_path}/uparea_{n}hr_{start_year}-{start_year+years-1}.npy",
+        f"{folder_path}/uparea_{n}hr_{date_range_label}.npy",
         uparea_data.astype(np.float32),
     )
 
@@ -91,17 +112,20 @@ def process_era5_variable(varname):
     pid = os.getpid()
     print(f"Process {pid} is processing {varname}")
     data_list = []
-    for i in tqdm(range(years), leave=False):
+    for year in tqdm(years_list, leave=False):
         ds1 = xr.load_dataset(
-            f"/lcrc/project/generative_hydrology/flood_model/data/COPERNICUS_DATA/{varname}/{varname}_{start_year+i}.grib",
+            f"/lcrc/project/generative_hydrology/flood_model/data/COPERNICUS_DATA/{varname}/{varname}_{year}.grib",
             engine="cfgrib",
             decode_timedelta=True,
         )
         ds1 = regrid_to_glofas(ds1)
+        # Compute the time slice for this year, clamped to the requested date range
+        year_slice_start = max(date_start, pd.Timestamp(f"{year}-01-01"))
+        year_slice_end = min(date_end, pd.Timestamp(f"{year}-12-31"))
         # The data files for some variables contain data for the last day of 1999. Some data files do not have the step dimension and instead flatten this dimension with the time dimension. Thus we select data based on a date range.
         for var in ds1.data_vars:
             ds1_slice = ds1[var].sel(
-                time=slice(f"{start_year+i}-01-01", f"{start_year+i}-12-31")
+                time=slice(str(year_slice_start.date()), str(year_slice_end.date()))
             ).load()
             if (
                 ds1_slice.data.ndim == 4
@@ -121,14 +145,14 @@ def process_era5_variable(varname):
                 -1, ds1_slice_data.shape[-2], ds1_slice_data.shape[-1]
             )  # flatten time and (possible) step dimensions
             if varname != "2m_temperature" and np.nanmin(data3d) < 0:
-                print(f"Clipping negative values for {varname} year {start_year+i}")
+                print(f"Clipping negative values for {varname} year {year}")
                 data3d = data3d.clip(0)
-            print(f"    year {i} var {var} max {np.nanmax(data3d)}")
+            print(f"    year {year} var {var} max {np.nanmax(data3d)}")
             data_list.append(np.nan_to_num(data3d))  # masked_invalid
     dshape = data_list[-1].shape
     data_all = np.concatenate(data_list).reshape(-1, dshape[-2], dshape[-1])
     np.save(
-        f"{folder_path}/{varname}_{n}hr_{start_year}-{start_year+years-1}.npy",
+        f"{folder_path}/{varname}_{n}hr_{date_range_label}.npy",
         data_all.astype(np.float32),
     )
 
@@ -137,16 +161,18 @@ def process_era5_variable(varname):
 ####################
 def process_meta(varname):
     dates_list = []
-    for i in tqdm(range(years), leave=False):
+    for year in tqdm(years_list, leave=False):
         ds1 = xr.open_dataset(
-            f"/lcrc/project/generative_hydrology/flood_model/data/COPERNICUS_DATA/{varname}/{varname}_{start_year+i}.grib",
+            f"/lcrc/project/generative_hydrology/flood_model/data/COPERNICUS_DATA/{varname}/{varname}_{year}.grib",
             engine="cfgrib",
             decode_timedelta=True,
         )
+        year_slice_start = max(date_start, pd.Timestamp(f"{year}-01-01"))
+        year_slice_end = min(date_end, pd.Timestamp(f"{year}-12-31"))
         # The data files for some variables contain data for the last day of 1999. Some data files do not have the step dimension and instead flatten this dimension with the time dimension. Thus we select data based on a date range.
         for var in ds1.data_vars:
             ds1_slice = ds1[var].sel(
-                time=slice(f"{start_year+i}-01-01", f"{start_year+i}-12-31")
+                time=slice(str(year_slice_start.date()), str(year_slice_end.date()))
             )
             if ds1_slice.step.ndim != 0:
                 dates_one_year = [
@@ -162,19 +188,19 @@ def process_meta(varname):
     lon = np.arange(lon_start, lon_end + 0.05, 0.05)  # step = 0.1
     lat = np.arange(lat_start, lat_end - 0.05, -0.05)  # step = -0.1 (north → south)
     date = np.concatenate(dates_list)
-    np.save(f"{folder_path}/date_{n}hr_{start_year}-{start_year+years-1}.npy", date)
+    np.save(f"{folder_path}/date_{n}hr_{date_range_label}.npy", date)
     np.save(
-        f"{folder_path}/lat_{n}hr_{start_year}-{start_year+years-1}.npy",
+        f"{folder_path}/lat_{n}hr_{date_range_label}.npy",
         lat.astype(np.float32),
     )
     np.save(
-        f"{folder_path}/lon_{n}hr_{start_year}-{start_year+years-1}.npy",
+        f"{folder_path}/lon_{n}hr_{date_range_label}.npy",
         lon.astype(np.float32),
     )
 
 def sanity_check(varname):
     data_np = np.load(
-        f"{folder_path}/{varname}_{n}hr_{start_year}-{start_year+years-1}.npy",
+        f"{folder_path}/{varname}_{n}hr_{date_range_label}.npy",
     )
     print(f"{varname} {data_np.shape} max={np.max(data_np)}")
 
@@ -183,9 +209,9 @@ def sanity_check(varname):
 ###########################
 def process_streamflow_variable(varname):
     data_list = []
-    for i in tqdm(range(years), leave=False):
+    for year in tqdm(years_list, leave=False):
         ds1 = xr.load_dataset(
-            f"/lcrc/project/generative_hydrology/flood_model/data/LIS/{varname}/{varname}_{start_year+i}.grib",
+            f"/lcrc/project/generative_hydrology/flood_model/data/LIS/{varname}/{varname}_{year}.grib",
             engine="cfgrib",
             decode_timedelta=False,
         )
@@ -194,9 +220,11 @@ def process_streamflow_variable(varname):
             longitude=slice(lon_start - eps, lon_end + eps),
             latitude=slice(lat_start + eps, lat_end - eps),
         )  # add small value eps to include the boundary points
+        year_slice_start = max(date_start, pd.Timestamp(f"{year}-01-01"))
+        year_slice_end = min(date_end, pd.Timestamp(f"{year}-12-31"))
         for var in ds1.data_vars:
             ds1_slice = ds1[var].sel(
-                time=slice(f"{start_year+i}-01-01", f"{start_year+i}-12-31")
+                time=slice(str(year_slice_start.date()), str(year_slice_end.date()))
             )
             data3d = ds1_slice.values
             print(data3d.shape)
@@ -204,7 +232,7 @@ def process_streamflow_variable(varname):
     dshape = data_list[-1].shape
     data_all = np.concatenate(data_list).reshape(-1, dshape[-2], dshape[-1])
     np.save(
-        f"{folder_path}/{varname}_{n}hr_{start_year}-{start_year+years-1}.npy",
+        f"{folder_path}/{varname}_{n}hr_{date_range_label}.npy",
         data_all.astype(np.float32),
     )
 
@@ -212,7 +240,6 @@ def process_streamflow_variable(varname):
 if __name__ == "__main__":
     process_dem()
     process_uparea()
-    import sys;sys.exit()
     process_meta("runoff")
 
     set_start_method("spawn", force=True)
@@ -224,8 +251,8 @@ if __name__ == "__main__":
         "surface_solar_radiation_downwards",
         "2m_temperature",
     ]
-   #  with Pool(processes=len(era5_variables)) as pool:
-   #      results = pool.map(process_era5_variable, era5_variables)
+    with Pool(processes=len(era5_variables)) as pool:
+        results = pool.map(process_era5_variable, era5_variables)
     glofas_variables = [
         "river_discharge_in_the_last_24_hours",
         "runoff_water_equivalent",

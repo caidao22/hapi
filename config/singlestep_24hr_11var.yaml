@@ -5,7 +5,7 @@
   in_variables: ['river_discharge_in_the_last_24_hours', 'runoff_water_equivalent', 'snow_depth_water_equivalent', 'soil_wetness_index', 'runoff', 'total_precipitation', 'total_evaporation', 'volumetric_soil_water_layer_1', 'surface_solar_radiation_downwards', '2m_temperature', 'dem']
   num_prognostic: 10  # output = first N variables from in_variables
   inputdir: /lcrc/project/generative_hydrology/hongzh
-  years: '2005-2023'
+  date_range: '2005-2023'
   outdir: ./multivar_24hr_dt1_lcrc_sep16_v2
   hot_start: true
   fine_tune: false

@@ -5,7 +5,7 @@
   in_variables: ['runoff']
   num_prognostic: 1  # output = first N variables from in_variables
   inputdir: ./preprocessed_data
-  years: '2005-2023'
+  date_range: '2005-2023'
   outdir: ./wandb_univar_1hr
   hot_start: false
   wandblogger: true
