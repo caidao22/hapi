@@ -282,6 +282,10 @@ class trainer:
             use_fused_attn = self.config["parameters"]["use_fused_attn"]
         else:
             use_fused_attn = False
+        num_stages = len(self.config["parameters"]["depths"].split())
+        mlp_ratio = self.config["parameters"].get(
+            "mlp_ratio", [2.0] + [4.0] * (num_stages - 1)
+        )
         if self.config["parameters"]["model"] == "swinv2":
             model = SwinTransformerV2(
                 img_size=self.grid_size,
@@ -303,26 +307,29 @@ class trainer:
                 use_skip_connections=use_skip_connections,
                 use_fused_attn=use_fused_attn,
             ).to(self.device, dtype=torch.get_default_dtype())
-        elif self.config["parameters"]["model"] == "swinrope":  # TODO: add history_size
+        elif self.config["parameters"]["model"] == "swinrope":
             from models.swin_transformer_rope import RoPESwinTransformer
 
             model = RoPESwinTransformer(
                 img_size=self.grid_size,
                 in_chans=len(self.config["in_variables"]),
                 out_chans=self.num_prognostic,
+                history_size=self.history_size,
                 patch_size=self.config["parameters"]["patch_size"],
                 embed_dim=embed_dim,
                 window_size=self.config["parameters"]["window_size"],
                 patch_norm=False,
                 drop_path_rate=0.1,
-                ape=False,  # absolute position embedding
                 depths=tuple(map(int, self.config["parameters"]["depths"].split())),
                 num_heads=tuple(
                     len(self.config["in_variables"]) * 2**i for i in range(4)
                 ),
+                use_checkpoint=use_checkpoint,
+                gated_attn=gated_attn,
+                use_skip_connections=use_skip_connections,
+                use_fused_attn=use_fused_attn,
                 rope_theta=10.0,
                 rope_mixed=True,
-                use_rpb=False,
             ).to(self.device, dtype=torch.get_default_dtype())
         else:
             raise NotImplementedError(

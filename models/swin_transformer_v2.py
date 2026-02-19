@@ -296,8 +296,8 @@ class WindowAttention(nn.Module):
             )
         else:
             # Original implementation
+            q = q * logit_scale
             attn = q @ k.transpose(-2, -1)
-            attn = attn * logit_scale
             attn = attn + relative_position_bias.unsqueeze(0)
 
             if mask is not None:
@@ -648,9 +648,10 @@ class BasicLayer(nn.Module):
         norm_layer=nn.LayerNorm,
         downsample=None,
         use_checkpoint=False,
-        pretrained_window_size=0,
         gated_attn=False,
         use_fused_attn=False,
+        block_cls=None,
+        **block_kwargs,
     ):
 
         super().__init__()
@@ -659,10 +660,13 @@ class BasicLayer(nn.Module):
         self.depth = depth
         self.use_checkpoint = use_checkpoint
 
+        if block_cls is None:
+            block_cls = SwinTransformerBlock
+
         # build blocks
         self.blocks = nn.ModuleList(
             [
-                SwinTransformerBlock(
+                block_cls(
                     dim=dim,
                     input_resolution=input_resolution,
                     num_heads=num_heads,
@@ -677,9 +681,9 @@ class BasicLayer(nn.Module):
                     ),
                     norm_layer=norm_layer,
                     extra_norm=True if (depth >= 18 and (i + 1) % 6 == 0) else False,
-                    pretrained_window_size=pretrained_window_size,
                     gated_attn=gated_attn,
                     use_fused_attn=use_fused_attn,
+                    **block_kwargs,
                 )
                 for i in range(depth)
             ]
@@ -764,6 +768,8 @@ class BasicLayer_up(nn.Module):
         use_checkpoint=False,
         gated_attn=False,
         use_fused_attn=False,
+        block_cls=None,
+        **block_kwargs,
     ):
 
         super().__init__()
@@ -772,10 +778,13 @@ class BasicLayer_up(nn.Module):
         self.depth = depth
         self.use_checkpoint = use_checkpoint
 
+        if block_cls is None:
+            block_cls = SwinTransformerBlock
+
         # build blocks
         self.blocks = nn.ModuleList(
             [
-                SwinTransformerBlock(
+                block_cls(
                     dim=dim,
                     input_resolution=input_resolution,
                     num_heads=num_heads,
@@ -791,6 +800,7 @@ class BasicLayer_up(nn.Module):
                     norm_layer=norm_layer,
                     gated_attn=gated_attn,
                     use_fused_attn=use_fused_attn,
+                    **block_kwargs,
                 )
                 for i in range(depth)
             ]
@@ -1033,7 +1043,8 @@ class SwinTransformerV2(nn.Module):
         gated_attn=False,
         use_skip_connections=True,
         use_fused_attn=False,
-        **kwargs,
+        block_cls=None,
+        **block_kwargs,
     ):
         super().__init__()
         self.img_size = to_2tuple(img_size)
@@ -1085,9 +1096,6 @@ class SwinTransformerV2(nn.Module):
                     patches_resolution[0] // (2**i_layer),
                     patches_resolution[1] // (2**i_layer),
                 ),
-                # layer = BasicLayer(dim=int(embed_dim),
-                #     input_resolution=(patches_resolution[0],
-                #     patches_resolution[1]),
                 depth=depths[i_layer],
                 num_heads=num_heads[i_layer],
                 window_size=window_size,
@@ -1098,11 +1106,12 @@ class SwinTransformerV2(nn.Module):
                 drop_path=dpr[sum(depths[:i_layer]) : sum(depths[: i_layer + 1])],
                 norm_layer=norm_layer,
                 downsample=PatchMerging if (i_layer < self.num_layers - 1) else None,
-                # downsample = None,
                 use_checkpoint=use_checkpoint,
                 pretrained_window_size=pretrained_window_sizes[i_layer],
                 gated_attn=gated_attn,
                 use_fused_attn=use_fused_attn,
+                block_cls=block_cls,
+                **block_kwargs,
             )
             self.layers.append(layer)
 
@@ -1154,6 +1163,8 @@ class SwinTransformerV2(nn.Module):
                 use_checkpoint=use_checkpoint,
                 gated_attn=gated_attn,
                 use_fused_attn=use_fused_attn,
+                block_cls=block_cls,
+                **block_kwargs,
             )
             self.layers_up.append(layer_up)
 
