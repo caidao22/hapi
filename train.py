@@ -199,10 +199,6 @@ class trainer:
                 if ismain():
                     print(f"Fine-tuning disabled: checkpoint not found.")
 
-        if self.config["hot_start"] or self.config["fine_tune"]:
-            compute_stats = False
-        else:
-            compute_stats = True
         (
             self.train_dataloader,
             self.val_dataloader,
@@ -226,7 +222,7 @@ class trainer:
         if ismain():
             elapsed = timeit.default_timer() - tr_start
             print(f"Creating dataloaders takes {elapsed:.3f}s.")
-            if print_summary and compute_stats:
+            if print_summary:
                 print("===========================================================")
                 print("Variable             Center        Scale        Nonzeromins")
                 print("===========================================================")
@@ -474,9 +470,6 @@ class trainer:
                     "best_val_metric": val_logs["val_loss"],
                     "model_state": self.model.state_dict(),
                     "optimizer_state": self.optimizer.state_dict(),
-                    "train_centers": self.train_dataloader.dataset.centers,
-                    "train_scales": self.train_dataloader.dataset.scales,
-                    "train_nonzeromins": self.train_dataloader.dataset.nonzeromins,
                     "loss_params": self.loss_params.detach().cpu() if self.loss_params is not None else None,
                 }
                 self.save_checkpoint(
@@ -541,28 +534,6 @@ class trainer:
                     )
             
             self.current_epoch = state["epoch"]
-        if "train_centers" in state and "train_scales" in state:
-            if hasattr(self, "train_dataloader"):
-                self.train_dataloader.dataset.set_centers_scales(
-                    state["train_centers"], state["train_scales"]
-                )
-            if hasattr(self, "val_dataloader"):
-                self.val_dataloader.dataset.set_centers_scales(
-                    state["train_centers"], state["train_scales"]
-                )
-            if hasattr(self, "test_dataloader"):
-                self.test_dataloader.dataset.set_centers_scales(
-                    state["train_centers"], state["train_scales"]
-                )
-        if "train_nonzeromins" in state:
-            if hasattr(self, "train_dataloader"):
-                self.train_dataloader.dataset.set_nonzeromins(
-                    state["train_nonzeromins"]
-                )
-            if hasattr(self, "val_dataloader"):
-                self.val_dataloader.dataset.set_nonzeromins(state["train_nonzeromins"])
-            if hasattr(self, "test_dataloader"):
-                self.test_dataloader.dataset.set_nonzeromins(state["train_nonzeromins"])
         if "loss_params" in state and self.loss_params is not None:
             saved_lp = state["loss_params"]
             # Handle old checkpoint format where loss_params was a list
@@ -763,4 +734,3 @@ if __name__ == "__main__":
         tr = trainer(
             config, args, data_percentage_range=(0, 1)
         )  # use a small subset for memory profiling
-        tr.mem_prof()

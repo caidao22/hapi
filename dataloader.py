@@ -28,7 +28,6 @@ def get_dataloaders(
     dates=None,
     masks=None,
     stats_path=None,
-    compute_stats=True,
 ):
     if custom_norm is None:
         custom_norm = []
@@ -156,7 +155,7 @@ def get_dataloaders(
     num_static = len(static_fields) if static_fields else 0
     num_total = num_dynamic + num_static
 
-    have_stats = False
+    # Load or compute raw statistics (dataset property, independent of custom_norm)
     if stats_path is not None and os.path.exists(stats_path):
         with np.load(stats_path) as stats:
             means = torch.from_numpy(stats["means"])
@@ -164,8 +163,7 @@ def get_dataloaders(
             mins = torch.from_numpy(stats["mins"])
             maxs = torch.from_numpy(stats["maxs"])
             nzmins = torch.from_numpy(stats["nzmins"])
-        have_stats = True
-    elif compute_stats:
+    else:
         means, stds, mins, maxs, nzmins = compute_dataloader_stats(
             train_dataloader,
             num_total,
@@ -173,7 +171,6 @@ def get_dataloaders(
             device=device,
             masks=masks,
         )
-        have_stats = True
         if ismain() and stats_path is not None:
             np.savez(
                 stats_path,
@@ -183,22 +180,23 @@ def get_dataloaders(
                 maxs=maxs,
                 nzmins=nzmins,
             )
-    if have_stats:
-        centers = means
-        scales = stds
-        if custom_norm:
-            for i in range(num_total):
-                if custom_norm[i] == "minmax":
-                    centers[i] = mins[i]
-                    scales[i] = maxs[i]
-                elif custom_norm[i] == "na":
-                    centers[i] = 0
-                    scales[i] = 1
-        train_ds.set_centers_scales(centers, scales)
-        train_ds.set_nonzeromins(nzmins)
-        if val_ds is not None:
-            val_ds.set_centers_scales(centers, scales)
-            val_ds.set_nonzeromins(nzmins)
+
+    # Derive centers/scales from raw stats + custom_norm (always recomputed)
+    centers = means.clone()
+    scales = stds.clone()
+    if custom_norm:
+        for i in range(num_total):
+            if custom_norm[i] == "minmax":
+                centers[i] = mins[i]
+                scales[i] = maxs[i] - mins[i]
+            elif custom_norm[i] == "na":
+                centers[i] = 0
+                scales[i] = 1
+    train_ds.set_centers_scales(centers, scales)
+    train_ds.set_nonzeromins(nzmins)
+    if val_ds is not None:
+        val_ds.set_centers_scales(centers, scales)
+        val_ds.set_nonzeromins(nzmins)
     return train_dataloader, val_dataloader, train_sampler, val_sampler
 
 

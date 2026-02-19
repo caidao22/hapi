@@ -135,7 +135,6 @@ class inference(trainer):
                 "inference_dt"
             ],  # 3 corresponds to 6hr interval for 2-hourly data; 1 corresponds to 24hr interval for daily data
             dates=date,
-            compute_stats=False,
             stats_path=f"{config['inputdir']}/normalization_stats.npz",  # load stats saved during training
         )
         print(
