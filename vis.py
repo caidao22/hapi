@@ -203,7 +203,7 @@ def plot_prediction(
                 f'Model Prediction (Lead Time = {24*(step+1)} hrs)\n {dates[step].astype("datetime64[h]")}',
                 fontsize=16,
             )
-        fig.colorbar(
+        cbar = fig.colorbar(
             im,
             ax=ax,
             orientation="vertical",
@@ -305,19 +305,21 @@ def plot_severity_map(severity_list, dates=None, return_levels=None):
     Parameters:
     severity (xarray.DataArray): 2D array of severity levels with dimensions (lat, lon).
     """
+    if dates is not None:
+        dates = np.atleast_1d(dates)
     ndays = len(severity_list)
     fig, axs = plt.subplots(
-        1, ndays, figsize=(8 * ndays, 7), subplot_kw={"projection": ccrs.PlateCarree()}
+        1, ndays, figsize=(8 * ndays, 7), subplot_kw={"projection": ccrs.PlateCarree()}, squeeze=False
     )
     for i in range(ndays):
-        ax = axs[i]
+        ax = axs[0, i]
         ax.add_feature(
             cfeature.LAND, facecolor="#f0e6c8", edgecolor="0.3", linewidth=0.2
         )
         ax.add_feature(cfeature.STATES, linewidth=0.1)
         ax.add_feature(cfeature.RIVERS, linewidth=0.3, edgecolor="steelblue")
         if dates is not None:
-            ax.set_title(f"IL {dates[0,i].astype('datetime64[h]')}", fontsize=14)
+            ax.set_title(f"IL {dates[i].astype('datetime64[h]')}", fontsize=14)
         severity = severity_list[i]
         # Restrict to dataset extent
         # Use discrete colormap if return_levels are provided
