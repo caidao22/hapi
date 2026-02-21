@@ -25,7 +25,7 @@ sweep_configuration = {
     "name": "arch-sweep",
     "metric": {
         "goal": "minimize",
-        "name": "train_loss",
+        "name": "val_discharge_rmse",
     },
     "early_terminate": {"type": "hyperband", "min_iter": 5, "eta": 3},
     "parameters": {

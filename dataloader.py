@@ -393,6 +393,26 @@ class ERA5Dataset(Dataset):
                 )
         return img
 
+    def _custom_denormalize(self, img, channels):
+        """Inverse of _custom_normalize.  Returns a **new** tensor."""
+        out = img.clone()
+        for i, c in enumerate(range(channels.start, channels.stop)):
+            norm_type = self.custom_norm[c] if self.custom_norm else "std"
+            if norm_type in ("std", "minmax", "na"):
+                center = self.centers[c].to(img.device)
+                scale = self.scales[c].to(img.device)
+                for _ in range(img.dim() - 2):
+                    center = center.unsqueeze(-1)
+                    scale = scale.unsqueeze(-1)
+                out[:, i] = out[:, i] * scale + center
+            elif norm_type == "log1p":
+                out[:, i] = torch.expm1(out[:, i])
+            else:
+                raise NotImplementedError(
+                    f"Unknown normalization method: {norm_type}"
+                )
+        return out
+
     def set_centers_scales(self, centers, scales):
         """Set normalization parameters. ``centers`` and ``scales`` are 1-D
         tensors indexed by global channel number (dynamic channels first,

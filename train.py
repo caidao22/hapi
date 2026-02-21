@@ -27,7 +27,7 @@ from distributed import (
 from torch.nn.modules.utils import consume_prefix_in_state_dict_if_present
 
 from models.swin_transformer_v2 import SwinTransformerV2
-from loss import build_loss, weighted_mse, PerceptualLoss
+from loss import build_loss, PerceptualLoss
 
 torch.set_float32_matmul_precision("high")
 torch.backends.cudnn.allow_tf32 = True
@@ -256,9 +256,6 @@ class trainer:
         )  # frequency of printing the details
         # Choose variables for loss calculations
         self.criterion, self.loss_params = build_loss(config, self.device)
-        # validation metric (weighted MSE) — prognostic variables only
-        pw = config.get("prior_weights")
-        self._val_weight = torch.tensor(pw, device=self.device) if pw else torch.ones(self.num_prognostic, device=self.device)
         # Precompute denoising thresholds for vectorized application
         self._denoise_mask = None
         ds = self.train_dataloader.dataset
@@ -474,6 +471,7 @@ class trainer:
                         {
                             "train_loss": tr_logs["loss"],
                             "val_loss": val_logs["val_loss"],
+                            "val_discharge_rmse": val_logs["val_discharge_rmse"],
                         },
                         step=epoch,
                     )
@@ -483,15 +481,18 @@ class trainer:
                 val_logs["val_loss"] = reduce_scalar(
                     val_logs["val_loss"], self.device, op=dist.ReduceOp.AVG
                 )  # reduce to rank 0 by default
+                val_logs["val_discharge_rmse"] = reduce_scalar(
+                    val_logs["val_discharge_rmse"], self.device, op=dist.ReduceOp.AVG
+                )
             if ismain() and not self.config["no_validation"]:
-                if val_logs["val_loss"] < self.best_val_metric:
-                    self.best_val_metric = val_logs["val_loss"]
+                if val_logs["val_discharge_rmse"] < self.best_val_metric:
+                    self.best_val_metric = val_logs["val_discharge_rmse"]
                     is_best = True
                 else:
                     is_best = False
                 state = {
                     "epoch": epoch + 1,
-                    "best_val_metric": val_logs["val_loss"],
+                    "best_val_metric": val_logs["val_discharge_rmse"],
                     "model_state": self.model.state_dict(),
                     "optimizer_state": self.optimizer.state_dict(),
                     "loss_params": self.loss_params.detach().cpu() if self.loss_params is not None else None,
@@ -669,8 +670,12 @@ class trainer:
     def validate_one_epoch(self, epoch):
         val_time = 0
         val_loss = []
-        val_wmse = []
+        val_n = []
+        val_per_var = []
+        val_per_var_rmse_phy = []
         steps = self.config["steps"]
+        denorm = self.val_dataloader.dataset._custom_denormalize
+        target_channels = self.val_dataloader.dataset._target_channels
         with torch.no_grad():
             for i, (input, target, _) in enumerate(self.val_dataloader):
                 val_start = timeit.default_timer()
@@ -680,16 +685,19 @@ class trainer:
                 amp_ctx = torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=self.use_amp)
                 amp_ctx.__enter__()
                 loss = 0
-                wmse_accum = 0
+                per_var_accum = 0
+                per_var_rmse_phy_accum = 0
                 for j in range(steps):  # multistep rollout
                     output = self.model(input)
                     if self.masks is not None:
                         output = output * self.masks[:self.num_prognostic]
                     loss_scalar, per_var = self.criterion(output, target[:, j : j + 1])
                     loss = loss + loss_scalar
-                    wmse_accum = wmse_accum + weighted_mse(
-                        output, target[:, j : j + 1], self._val_weight
-                    )
+                    per_var_accum = per_var_accum + per_var
+                    # Physical-scale MSE (denormalized)
+                    output_phy = denorm(output[:, 0], target_channels).unsqueeze(1)
+                    target_phy = denorm(target[:, j], target_channels).unsqueeze(1)
+                    per_var_rmse_phy_accum = per_var_rmse_phy_accum + torch.square(output_phy - target_phy).mean(dim=(0, 1, 3, 4))
                     # Denoise before feeding back into the next rollout step
                     if self._denoise_mask is not None:
                         output = torch.where(
@@ -711,33 +719,37 @@ class trainer:
                             * self.config["perceptual_loss"]
                         )
                 loss = loss / steps
-                wmse_accum = wmse_accum / steps
+                per_var_accum = per_var_accum / steps
+                per_var_rmse_phy_accum = per_var_rmse_phy_accum / steps
                 if self.ploss_model is not None:
                     loss = loss + ploss
                 amp_ctx.__exit__(None, None, None)
                 val_loss.append(loss.item())
-                val_wmse.append(wmse_accum.item())
+                val_n.append(input.shape[0])
+                val_per_var.append(per_var_accum.cpu().numpy())
+                val_per_var_rmse_phy.append(per_var_rmse_phy_accum.cpu().numpy())
                 val_end = timeit.default_timer()
                 val_time += val_end - val_start
                 if ismain() and (i == 0 or (i + 1) % self.print_rate == 0):
-                    if i == 0:
-                        # Full table at first validation step
-                        prior_wt = torch.tensor(self.config["prior_weights"]) if "prior_weights" in self.config else None
-                        print('\n' + _format_var_table(
-                            self.out_variables, per_var,
-                            prior_wt=prior_wt,
-                        ))
                     step_w = len(str(len(self.val_dataloader)))
                     print(
                         "  [%5d/%*d]  val_loss: %.2e"
                         % (epoch + 1, step_w, i + 1, loss.item())
                     )
-        logs = {"val_loss": np.mean(val_loss), "val_wmse": np.mean(val_wmse)}
+        # Weight by batch size so each sample contributes equally
+        # (accounts for a potentially smaller final batch)
+        n = np.array(val_n)
+        avg_loss = np.average(val_loss, weights=n)
+        avg_per_var = np.average(val_per_var, axis=0, weights=n)
+        avg_per_var_rmse_phy = np.sqrt(np.average(val_per_var_rmse_phy, axis=0, weights=n))
+        discharge_rmse = float(avg_per_var_rmse_phy[0])
+        logs = {"val_loss": avg_loss, "val_discharge_rmse": discharge_rmse}
         if ismain():
             print(
-                "── Valid Epoch %5d  │  time: %7.1fs  │  avg loss: %.2e  │  avg wmse: %.2e"
-                % (epoch + 1, val_time, np.mean(val_loss), np.mean(val_wmse))
+                "── Valid Epoch %5d  │  time: %7.1fs  │  avg loss: %.2e  │  discharge RMSE: %.2e"
+                % (epoch + 1, val_time, avg_loss, discharge_rmse)
             )
+            print(_format_var_table(self.out_variables, avg_per_var, per_var_rmse_phy=avg_per_var_rmse_phy))
         return val_time, logs
 
     def mem_prof(self):
