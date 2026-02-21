@@ -505,7 +505,11 @@ class trainer:
 
     def save_checkpoint(self, state, is_best, filepath=".", filename="checkpoint"):
         modelfile = filepath + "/" + filename + ".pth.tar"
-        torch.save(state, modelfile)
+        # Write to a temp file then atomically rename, so a kill mid-save
+        # cannot corrupt the existing checkpoint.
+        tmpfile = modelfile + ".tmp"
+        torch.save(state, tmpfile)
+        os.rename(tmpfile, modelfile)
         if is_best:
             shutil.copy(modelfile, filepath + "/model_best.pth.tar")
 
