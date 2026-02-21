@@ -376,7 +376,7 @@ class trainer:
             else:
                 run = wandb.init(
                     dir=self.config["outdir"],
-                    project="swin-flood",  # config=self.config # buggy init() changes entry type to string
+                    project=self.config.get("wandb_project", "swin-flood"),
                 )
             self.config["parameters"].update(
                 run.config
@@ -480,7 +480,7 @@ class trainer:
                     state, is_best, filepath=self.config["checkpoint_path"]
                 )
             barrier()
-        if self.config["wandblogger"] and self.conn.isdistributed:
+        if self.config["wandblogger"]:
             wandb.finish()
 
     def save_checkpoint(self, state, is_best, filepath=".", filename="checkpoint"):

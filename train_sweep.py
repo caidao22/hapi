@@ -1,6 +1,7 @@
 import argparse
 from ruamel.yaml import YAML
 import os
+import torch
 import wandb
 from train import trainer
 
@@ -58,8 +59,42 @@ else:
         config = yaml.load(stream)
     config["inputdir"] = "/lcrc/project/generative_hydrology/hongzh/5km_small"
     config["date_range"] = "202302-202304"
+    config["batch_size"] = 12
     config["hot_start"] = False
     config["wandblogger"] = True
+    config["wandb_project"] = "swin-flood-arch-sweep"
+    # Disable mmapdir to avoid read-write conflicts between parallel agents
+    # sharing the same scratch files. The sweep dataset is small enough to
+    # fit in memory.
+    config.pop("mmapdir", None)
     tr = trainer(config, args, defaultgpu=args.gpu)
 
-    wandb.agent(sweep_id, function=tr.train)
+    # Wrap tr.train() to gracefully handle OOM errors during sweep.
+    # Some hyperparameter combinations (e.g. small patch_size + large embed_dim)
+    # exceed GPU memory. Instead of crashing the agent, we catch OOM, report
+    # infinite loss so the Bayesian optimizer learns to avoid that region, and
+    # free GPU memory before the next trial.
+    def safe_train():
+        try:
+            tr.train()
+        except Exception as e:
+            import traceback
+            # Check if OOM-related (direct or wrapped in another exception)
+            is_oom = isinstance(e, torch.cuda.OutOfMemoryError) or (
+                "out of memory" in str(e)
+            ) or isinstance(getattr(e, "__cause__", None), torch.cuda.OutOfMemoryError)
+            print(f"{'OOM' if is_oom else type(e).__name__}: skipping this config.")
+            traceback.print_exc()
+            wandb.log({"oom": True, "train_loss": float("inf"), "val_discharge_rmse": float("inf")})
+        finally:
+            tr.model = None
+            tr.optimizer = None
+            tr.lr_scheduler = None
+            # Synchronize to clear any pending CUDA errors, then free memory.
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            # wandb.finish() is called in train() on success, but on OOM
+            # train() exits early, so finalize the run here.
+            wandb.finish()
+
+    wandb.agent(sweep_id, function=safe_train)
