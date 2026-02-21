@@ -283,9 +283,6 @@ class trainer:
         else:
             use_fused_attn = False
         num_stages = len(self.config["parameters"]["depths"].split())
-        mlp_ratio = self.config["parameters"].get(
-            "mlp_ratio", [2.0] + [4.0] * (num_stages - 1)
-        )
         if self.config["parameters"]["model"] == "swinv2":
             model = SwinTransformerV2(
                 img_size=self.grid_size,
@@ -300,7 +297,7 @@ class trainer:
                 ape=True,  # Combine absolute PE with relative PE
                 depths=tuple(map(int, self.config["parameters"]["depths"].split())),
                 num_heads=tuple(
-                    len(self.config["in_variables"]) * 2**i for i in range(4)
+                    len(self.config["in_variables"]) * 2**i for i in range(num_stages)
                 ),
                 use_checkpoint=use_checkpoint,
                 gated_attn=gated_attn,
@@ -322,7 +319,7 @@ class trainer:
                 drop_path_rate=0.1,
                 depths=tuple(map(int, self.config["parameters"]["depths"].split())),
                 num_heads=tuple(
-                    len(self.config["in_variables"]) * 2**i for i in range(4)
+                    len(self.config["in_variables"]) * 2**i for i in range(num_stages)
                 ),
                 use_checkpoint=use_checkpoint,
                 gated_attn=gated_attn,
