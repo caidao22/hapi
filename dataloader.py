@@ -318,14 +318,14 @@ class ERA5Dataset(Dataset):
         input_field = torch.from_numpy(
             self.data_array[
                 index : index + self.dt * self.history_size : self.dt
-            ]
+            ].copy()
         ).to(self.data_dtype)  # (T, C_dynamic, ...)
         target_field = torch.from_numpy(
             self.data_array[
                 index + self.dt * self.history_size :
                 index + self.dt * (self.history_size + self.future_size) : self.dt,
                 :self.num_prognostic,
-            ]
+            ].copy()
         ).to(self.data_dtype)  # (T, num_prognostic, ...)
         input_field, target_field = self._postprocess(input_field, target_field)
         # indices as a tensor
