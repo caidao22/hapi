@@ -1,3 +1,7 @@
+# Example usage:
+#   python3 data/data_preprocess_512_1152.py
+#   python3 data/data_preprocess_512_1152.py --date_range 202302-202304 --output_dir 5km_small
+
 import numpy as np
 import xarray as xr
 import xesmf as xe  # for regridding
@@ -83,6 +87,7 @@ def process_dem():
     eps=1e-5
     da = da.sel(longitude=slice(lon_start-eps, lon_end+eps), latitude=slice(lat_start+eps, lat_end-eps))
     dem_data = np.nan_to_num(da.data)  # (H, W) — static, no time tiling
+    dem_data = np.where(dem_data < -1e5, 0, dem_data)  # clamp fill values (e.g., -999999) to 0
     np.save(
         f"{folder_path}/dem_{n}hr_{date_range_label}.npy",
         dem_data.astype(np.float32),
@@ -239,6 +244,7 @@ def process_streamflow_variable(varname):
 
 if __name__ == "__main__":
     process_dem()
+    import sys;sys.exit()
     process_uparea()
     process_meta("runoff")
 
