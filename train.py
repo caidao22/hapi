@@ -29,21 +29,23 @@ from torch.nn.modules.utils import consume_prefix_in_state_dict_if_present
 from models.swin_transformer_v2 import SwinTransformerV2
 from loss import build_loss, weighted_mse, PerceptualLoss
 
-torch.backends.cudnn.allow_tf32 = False  # default is true
-torch.backends.cuda.matmul.allow_tf32 = True  # default is false
+torch.set_float32_matmul_precision("high")
+torch.backends.cudnn.allow_tf32 = True
 
 print_summary = True
 
 
-def _format_var_table(var_names, per_var_losses, prior_wt=None, unc_wt=None, indent=8):
+def _format_var_table(var_names, per_var_losses, prior_wt=None, unc_wt=None, log_var=None, per_var_rmse_phy=None, indent=8):
     """Return a formatted vertical table of per-variable losses and weights.
 
     Args:
         var_names:      list of variable names (all output variables).
         per_var_losses: per-variable loss values (all output variables).
         prior_wt:       prior weights from config (prognostic variables only), or None.
-        unc_wt:         learned uncertainty weights, i.e. exp(-log_vars)
+        unc_wt:         learned precision 1/σ², i.e. exp(-log_vars)
                         (prognostic variables only), or None.
+        log_var:        raw learnable log-variance params (prognostic variables only), or None.
+        per_var_rmse_phy: per-variable RMSE in physical (unnormalized) scale, or None.
         indent:         number of leading spaces for centering.
     """
     losses = per_var_losses.cpu().numpy() if hasattr(per_var_losses, 'cpu') else per_var_losses
@@ -53,6 +55,12 @@ def _format_var_table(var_names, per_var_losses, prior_wt=None, unc_wt=None, ind
     u_vals = None
     if unc_wt is not None:
         u_vals = unc_wt.detach().cpu().numpy() if hasattr(unc_wt, 'cpu') else unc_wt
+    lv_vals = None
+    if log_var is not None:
+        lv_vals = log_var.detach().cpu().numpy() if hasattr(log_var, 'cpu') else log_var
+    rmse_phy_vals = None
+    if per_var_rmse_phy is not None:
+        rmse_phy_vals = per_var_rmse_phy.cpu().numpy() if hasattr(per_var_rmse_phy, 'cpu') else per_var_rmse_phy
 
     name_w = max(len(n) for n in var_names)
     pad = ' ' * indent
@@ -60,19 +68,29 @@ def _format_var_table(var_names, per_var_losses, prior_wt=None, unc_wt=None, ind
     # Build header
     header = f"{pad}{'Variable':<{name_w}}  {'Per-Var Loss':>12}"
     sep_parts = [pad + '─' * name_w, '─' * 12]
+    if rmse_phy_vals is not None:
+        header += f"  {'RMSE_phy':>12}"
+        sep_parts.append('─' * 12)
     if p_vals is not None:
         header += f"  {'Prior Wt':>12}"
         sep_parts.append('─' * 12)
+    if lv_vals is not None:
+        header += f"  {'log σ²':>12}"
+        sep_parts.append('─' * 12)
     if u_vals is not None:
-        header += f"  {'Unc. Wt':>12}"
+        header += f"  {'1/σ²':>12}"
         sep_parts.append('─' * 12)
     sep = '  '.join(sep_parts)
 
     lines = [header, sep]
     for i, (name, loss) in enumerate(zip(var_names, losses)):
         row = f"{pad}{name:<{name_w}}  {loss:>12.2e}"
+        if rmse_phy_vals is not None:
+            row += f"  {rmse_phy_vals[i]:>12.2e}"
         if p_vals is not None:
             row += f"  {p_vals[i]:>12.2e}" if i < len(p_vals) else f"  {'':>12}"
+        if lv_vals is not None:
+            row += f"  {lv_vals[i]:>12.2f}" if i < len(lv_vals) else f"  {'':>12}"
         if u_vals is not None:
             row += f"  {u_vals[i]:>12.2e}" if i < len(u_vals) else f"  {'':>12}"
         lines.append(row)
@@ -257,6 +275,7 @@ class trainer:
         self.base_lr = self.config["parameters"]["base_lr"]
         self.warmup_lr = self.config["parameters"]["warmup_lr"]
         self.min_lr = self.config["parameters"]["min_lr"]
+        self.use_amp = config.get("amp", False)
 
     def get_model(self):
         if "embed_dim" in self.config["parameters"]:
@@ -412,10 +431,11 @@ class trainer:
             },
         ]
         if self.loss_params is not None:
+            self.uncertainty_lr = self.config.get("uncertainty_lr", 1e-3)
             param_groups.append(
                 {
                     "params": [self.loss_params],
-                    "lr": self.config["parameters"]["base_lr"],
+                    "lr": self.uncertainty_lr,
                     "weight_decay": 0.0,
                 },
             )
@@ -561,6 +581,8 @@ class trainer:
             if self.masks is not None:
                 target = target * self.masks[:self.num_prognostic]
             self.optimizer.zero_grad()
+            amp_ctx = torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=self.use_amp)
+            amp_ctx.__enter__()
             loss = 0
             for j in range(steps):  # multistep rollout
                 output = self.model(input)  # input [B T C H W]
@@ -573,9 +595,10 @@ class trainer:
                         # Full table at first step of each epoch
                         prior_wt = torch.tensor(self.config["prior_weights"]) if "prior_weights" in self.config else None
                         unc_wt = torch.exp(-self.loss_params).detach() if self.loss_params is not None else None
+                        log_var = self.loss_params.detach() if self.loss_params is not None else None
                         print('\n' + _format_var_table(
                             self.out_variables, per_var,
-                            prior_wt=prior_wt, unc_wt=unc_wt,
+                            prior_wt=prior_wt, unc_wt=unc_wt, log_var=log_var,
                         ))
                 # Denoise before feeding back into the next rollout step
                 # (applied after loss so the model gets full gradient signal)
@@ -601,6 +624,7 @@ class trainer:
             loss = loss / steps
             if self.ploss_model is not None:
                 loss = loss + ploss
+            amp_ctx.__exit__(None, None, None)
             loss.backward()
             self.optimizer.step()
             tr_loss.append(loss.item())
@@ -608,23 +632,28 @@ class trainer:
             tr_time += tr_end - tr_start
             if ismain() and (i == 0 or (i + 1) % self.print_rate == 0):
                 wt_info = ""
-                if self.loss_params is not None:
-                    wt = torch.exp(-self.loss_params).detach()
-                    wt_info = "  unc_wt:[%.2e,%.2e]" % (wt.min().item(), wt.max().item())
                 step_w = len(str(len(self.train_dataloader)))
+                lr_info = "lr: %.2e" % self.optimizer.param_groups[0]["lr"]
+                if self.loss_params is not None:
+                    lr_info += "  unc_lr: %.2e" % self.optimizer.param_groups[1]["lr"]
                 print(
-                    "  [%5d/%*d]  loss: %.2e  lr: %.2e%s"
+                    "  [%5d/%*d]  loss: %.2e  %s%s"
                     % (
                         epoch + 1,
                         step_w,
                         i + 1,
                         loss.item(),
-                        self.optimizer.param_groups[0]["lr"],
+                        lr_info,
                         wt_info,
                     )
                 )
             if hasattr(self, "lr_scheduler"):
                 self.lr_scheduler.step_update(epoch * len(self.train_dataloader) + i)
+                # Restore fixed LR for loss params — scheduler overwrites all
+                # param groups, but uncertainty weights should not follow the
+                # cosine/warmup schedule or scale with batch size / world size.
+                if self.loss_params is not None:
+                    self.optimizer.param_groups[1]["lr"] = self.uncertainty_lr
         logs = {"loss": np.mean(tr_loss)}
         if ismain():
             print(
@@ -644,6 +673,8 @@ class trainer:
                 input, target = input.to(self.device), target.to(self.device)
                 if self.masks is not None:
                     target = target * self.masks[:self.num_prognostic]
+                amp_ctx = torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=self.use_amp)
+                amp_ctx.__enter__()
                 loss = 0
                 wmse_accum = 0
                 for j in range(steps):  # multistep rollout
@@ -679,6 +710,7 @@ class trainer:
                 wmse_accum = wmse_accum / steps
                 if self.ploss_model is not None:
                     loss = loss + ploss
+                amp_ctx.__exit__(None, None, None)
                 val_loss.append(loss.item())
                 val_wmse.append(wmse_accum.item())
                 val_end = timeit.default_timer()
