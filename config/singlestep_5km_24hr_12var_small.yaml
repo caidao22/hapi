@@ -1,0 +1,47 @@
+  group: multivar_5km_24hr_dt1_lcrc_gated_feb19_small
+  steps: 1
+  step_interval_tag: 24hr
+  batch_size: 12
+  in_variables: ['river_discharge_in_the_last_24_hours', 'runoff_water_equivalent', 'snow_depth_water_equivalent', 'soil_wetness_index', 'runoff', 'total_precipitation', 'total_evaporation', 'volumetric_soil_water_layer_1', 'surface_solar_radiation_downwards', '2m_temperature', 'dem', 'uparea']
+  num_prognostic: 10  # output = first N variables from in_variables
+  inputdir: /lcrc/project/generative_hydrology/hongzh/5km
+  date_range: '2005-2024'
+  #outdir: ./multivar_5km_24hr_dt1_lcrc_dec05
+  outdir: multivar_5km_24hr_dt1_lcrc_gated_feb19_small
+  hot_start: true
+  fine_tune: false
+  wandblogger: false
+  no_validation: false
+  loss: wmae # wmae, wmse, or any PyTorch nn loss (e.g., MSELoss, L1Loss, HuberLoss, SmoothL1Loss)
+  uncertainty_loss: true
+  # init_log_vars: [-4.443, -2.845, -9.342, -5.037, -3.329, -2.370, -7.596, -3.778, -2.332, -3.169]
+  #### Optional ####
+  mmapdir: /scratch
+  num_static: 2
+  # prior_weights: [1.0, 0.14, 50, 0.06, 0.17, 0.14, 250, 0.04, 0.04, 0.04]
+  prior_weights: [5.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+  # custom_norm: ['log1p', 'std', 'minmax', 'std', 'std', 'std', 'minmax', 'std', 'std', 'std', 'std', 'std']
+  custom_norm: ['log1p', 'log1p', 'log1p', 'minmax', 'log1p', 'log1p', 'std', 'minmax', 'std', 'std', 'std', 'log1p']
+  history_size: 2
+  #### Model parameters ####
+  parameters:
+    model: swinrope # swinv2 or swinrope. swinv2 uses ape. swinrope uses rope 
+    patch_size: 2
+    embed_dim: 96
+    window_size: 8
+    depths: '2 2 4'
+    epochs: 18000
+    warmup_epochs: 2
+    weight_decay: 1e-8 # unused
+    base_lr: 5e-05
+    warmup_lr: 1e-08
+    min_lr: 1e-07
+    lr_scheduler_name: cosine
+    lr_scheduler_epochs_per_cycle: 20
+    lr_scheduler_decay_epochs: 20 # only for step lr
+    lr_scheduler_decay_rate: 0.1 # only for step lr
+    lr_scheduler_multisteps: []
+    lr_scheduler_warmup_prefix: true
+    use_checkpoint: true
+    gated_attn: true
+    use_fused_attn: true
