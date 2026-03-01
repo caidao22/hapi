@@ -17,6 +17,7 @@ def get_dataloaders(
     batch_size,
     data_array,  # (C, T, ...) or list of (T, ...) for dynamic variables
     num_prognostic,  # first N dynamic variables are prediction targets
+    num_forcing=0,  # next M dynamic variables are forcing (not predicted, ground-truth at each step)
     static_fields=None,  # list of spatial arrays for static variables
     custom_norm=None,  # normalization identifiers for all channels (dynamic + static)
     history_size=2,
@@ -42,6 +43,7 @@ def get_dataloaders(
             [da[: int(da.shape[0] * split[0])] for da in data_array],
             torch.get_default_dtype(),
             num_prognostic=num_prognostic,
+            num_forcing=num_forcing,
             static_fields=static_fields,
             custom_norm=custom_norm,
             dt=dt,
@@ -56,6 +58,7 @@ def get_dataloaders(
             data_array[: int(data_array.shape[0] * split[0])],
             torch.get_default_dtype(),
             num_prognostic=num_prognostic,
+            num_forcing=num_forcing,
             static_fields=static_fields,
             custom_norm=custom_norm,
             dt=dt,
@@ -90,6 +93,7 @@ def get_dataloaders(
                 ],
                 torch.get_default_dtype(),
                 num_prognostic=num_prognostic,
+                num_forcing=num_forcing,
                 static_fields=static_fields,
                 custom_norm=custom_norm,
                 dt=dt,
@@ -114,6 +118,7 @@ def get_dataloaders(
                 ],
                 torch.get_default_dtype(),
                 num_prognostic=num_prognostic,
+                num_forcing=num_forcing,
                 static_fields=static_fields,
                 custom_norm=custom_norm,
                 dt=dt,
@@ -261,6 +266,7 @@ class ERA5Dataset(Dataset):
         data_array,
         data_dtype,
         num_prognostic,  # first N channels are prediction targets
+        num_forcing=0,  # next M channels are forcing (not predicted, ground-truth at each step)
         static_fields=None,  # list of spatial arrays
         custom_norm=None,
         data_freq=1,
@@ -275,6 +281,7 @@ class ERA5Dataset(Dataset):
         self.data_dtype = data_dtype
         self.dt = dt
         self.num_prognostic = num_prognostic
+        self.num_forcing = num_forcing
         if custom_norm is None:
             custom_norm = []
         num_dynamic = data_array.shape[1] if not isinstance(data_array, (list, tuple)) else len(data_array)
@@ -304,7 +311,8 @@ class ERA5Dataset(Dataset):
         self._num_dynamic = num_dynamic
         # Channel index ranges for normalization
         self._dynamic_channels = slice(0, num_dynamic)
-        self._target_channels = slice(0, num_prognostic)
+        self._prognostic_channels = slice(0, num_prognostic)
+        self._target_channels = slice(0, num_prognostic + num_forcing)
         # Pre-normalized static tensor (set when set_centers_scales is called)
         self._static_normalized = None   
 
@@ -324,9 +332,9 @@ class ERA5Dataset(Dataset):
             self.data_array[
                 index + self.dt * self.history_size :
                 index + self.dt * (self.history_size + self.future_size) : self.dt,
-                :self.num_prognostic,
+                :self.num_prognostic + self.num_forcing,
             ].copy()
-        ).to(self.data_dtype)  # (T, num_prognostic, ...)
+        ).to(self.data_dtype)  # (T, num_prognostic + num_forcing, ...)
         input_field, target_field = self._postprocess(input_field, target_field)
         # indices as a tensor
         target_idx = torch.arange(
@@ -459,6 +467,7 @@ class MultiERA5Dataset(ERA5Dataset):
         data_array,  # list of arrays (T, ...) for dynamic variables
         data_dtype,
         num_prognostic,
+        num_forcing=0,
         static_fields=None,
         custom_norm=None,
         data_freq=1,
@@ -475,6 +484,7 @@ class MultiERA5Dataset(ERA5Dataset):
             data_array,
             data_dtype,
             num_prognostic,
+            num_forcing,
             static_fields,
             custom_norm,
             data_freq,
@@ -502,13 +512,14 @@ class MultiERA5Dataset(ERA5Dataset):
             input_field[:, ic] = torch.from_numpy(
                 self.data_array[ic][index : index + self.dt * self.history_size : self.dt].copy()
             )
-        # Target: only the first num_prognostic channels are prediction targets
+        # Target: first num_prognostic channels (prediction targets) + num_forcing channels (ground-truth forcing)
         tgt_start = index + self.dt * self.history_size
         tgt_end = index + self.dt * (self.history_size + self.future_size)
+        num_target_chans = self.num_prognostic + self.num_forcing
         sl0 = self.data_array[0][tgt_start : tgt_end : self.dt]
-        target_field = torch.empty(sl0.shape[0], self.num_prognostic, *sl0.shape[1:], dtype=self.data_dtype)
+        target_field = torch.empty(sl0.shape[0], num_target_chans, *sl0.shape[1:], dtype=self.data_dtype)
         target_field[:, 0] = torch.from_numpy(sl0.copy())
-        for oc in range(1, self.num_prognostic):
+        for oc in range(1, num_target_chans):
             target_field[:, oc] = torch.from_numpy(
                 self.data_array[oc][tgt_start : tgt_end : self.dt].copy()
             )

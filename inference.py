@@ -29,7 +29,8 @@ class inference(trainer):
         self.conn = DistributedSetup()
         self.device = self.conn.device
         self.num_static = config.get("num_static", 0)
-        self.num_prognostic = config.get("num_prognostic", len(config["in_variables"]) - self.num_static)
+        self.num_forcing = config.get("num_forcing", 0)
+        self.num_prognostic = config.get("num_prognostic", len(config["in_variables"]) - self.num_forcing - self.num_static)
         self.out_variables = config["in_variables"][:self.num_prognostic]
         load_variables = config["in_variables"]
         num_dynamic = len(load_variables) - self.num_static
@@ -123,6 +124,7 @@ class inference(trainer):
             config["batch_size"],
             data_array,
             num_prognostic=self.num_prognostic,
+            num_forcing=self.num_forcing,
             static_fields=static_fields if self.num_static > 0 else None,
             custom_norm=custom_norm,
             device=self.device,
@@ -191,6 +193,8 @@ class inference(trainer):
                         (input[:, 1:], input[:, 0:1]), dim=1
                     )  # shift the input
                     input[:, -1, :self.num_prognostic] = output[:, 0]
+                    if self.num_forcing > 0:
+                        input[:, -1, self.num_prognostic:self.num_prognostic + self.num_forcing] = target[:, j, self.num_prognostic:]
                 pred_list.append(output[:, -1, 0, :, :])  # get only the last one
                 target_list.append(target[:, -1, 0, :, :])
                 idx_list.append(index[:, -1])  # get only the last one

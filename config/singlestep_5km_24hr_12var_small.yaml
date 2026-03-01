@@ -14,15 +14,17 @@
   no_validation: false
   loss: wmae # wmae, wmse, or any PyTorch nn loss (e.g., MSELoss, L1Loss, HuberLoss, SmoothL1Loss)
   uncertainty_loss: true
-  # init_log_vars: [-4.443, -2.845, -9.342, -5.037, -3.329, -2.370, -7.596, -3.778, -2.332, -3.169]
+  init_log_vars: [-1.24, -2.23, -2.09, -3.21, -7.70, -6.37, -2.52, -3.24, -0.83, -2.34]
   #### Optional ####
   mmapdir: /scratch
   num_static: 2
+  num_forcing: 0
   # prior_weights: [1.0, 0.14, 50, 0.06, 0.17, 0.14, 250, 0.04, 0.04, 0.04]
   prior_weights: [5.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
   # custom_norm: ['log1p', 'std', 'minmax', 'std', 'std', 'std', 'minmax', 'std', 'std', 'std', 'std', 'std']
   custom_norm: ['log1p', 'log1p', 'log1p', 'minmax', 'log1p', 'log1p', 'std', 'minmax', 'std', 'std', 'std', 'log1p']
   history_size: 2
+  amp: true
   #### Model parameters ####
   parameters:
     model: swinrope # swinv2 or swinrope. swinv2 uses ape. swinrope uses rope 

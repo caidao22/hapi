@@ -108,7 +108,8 @@ class trainer:
         self.conn = DistributedSetup(defaultgpu=defaultgpu)
         self.device = self.conn.device
         self.num_static = config.get("num_static", 0)
-        self.num_prognostic = config.get("num_prognostic", len(config["in_variables"]) - self.num_static)
+        self.num_forcing = config.get("num_forcing", 0)
+        self.num_prognostic = config.get("num_prognostic", len(config["in_variables"]) - self.num_forcing - self.num_static)
         self.out_variables = config["in_variables"][:self.num_prognostic]
         load_variables = config["in_variables"]
         num_dynamic = len(load_variables) - self.num_static
@@ -226,6 +227,7 @@ class trainer:
             config["batch_size"],
             data_array,
             num_prognostic=self.num_prognostic,
+            num_forcing=self.num_forcing,
             static_fields=static_fields if self.num_static > 0 else None,
             custom_norm=custom_norm,
             distributed=self.conn.isdistributed,
@@ -584,7 +586,7 @@ class trainer:
             tr_start = timeit.default_timer()
             input, target = input.to(self.device), target.to(self.device)
             if self.masks is not None:
-                target = target * self.masks[:self.num_prognostic]
+                target = target * self.masks[:self.num_prognostic + self.num_forcing]
             self.optimizer.zero_grad()
             amp_ctx = torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=self.use_amp)
             amp_ctx.__enter__()
@@ -593,7 +595,7 @@ class trainer:
                 output = self.model(input)  # input [B T C H W]
                 if self.masks is not None:
                     output = output * self.masks[:self.num_prognostic]
-                loss_scalar, per_var = self.criterion(output, target[:, j : j + 1])
+                loss_scalar, per_var = self.criterion(output, target[:, j : j + 1, :self.num_prognostic])
                 loss = loss + loss_scalar
                 if ismain() and (i == 0 or (i + 1) % self.print_rate == 0):
                     if i == 0:
@@ -616,10 +618,12 @@ class trainer:
                     (input[:, 1:], input[:, 0:1]), dim=1
                 )  # shift the input
                 input[:, -1, :self.num_prognostic] = output[:, 0]
+                if self.num_forcing > 0:
+                    input[:, -1, self.num_prognostic:self.num_prognostic + self.num_forcing] = target[:, j, self.num_prognostic:]
                 if self.ploss_model is not None:
                     ploss = 0.0
                     input_target = torch.cat(
-                        (input[:, :-1], target[:, j : j + 1]), dim=1
+                        (input[:, :-1], target[:, j : j + 1, :self.num_prognostic]), dim=1
                     )
                     ploss = (
                         ploss
@@ -681,7 +685,7 @@ class trainer:
                 val_start = timeit.default_timer()
                 input, target = input.to(self.device), target.to(self.device)
                 if self.masks is not None:
-                    target = target * self.masks[:self.num_prognostic]
+                    target = target * self.masks[:self.num_prognostic + self.num_forcing]
                 amp_ctx = torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=self.use_amp)
                 amp_ctx.__enter__()
                 loss = 0
@@ -691,12 +695,12 @@ class trainer:
                     output = self.model(input)
                     if self.masks is not None:
                         output = output * self.masks[:self.num_prognostic]
-                    loss_scalar, per_var = self.criterion(output, target[:, j : j + 1])
+                    loss_scalar, per_var = self.criterion(output, target[:, j : j + 1, :self.num_prognostic])
                     loss = loss + loss_scalar
                     per_var_accum = per_var_accum + per_var
                     # Physical-scale MSE (denormalized)
                     output_phy = denorm(output[:, 0], target_channels).unsqueeze(1)
-                    target_phy = denorm(target[:, j], target_channels).unsqueeze(1)
+                    target_phy = denorm(target[:, j, :self.num_prognostic], target_channels).unsqueeze(1)
                     per_var_rmse_phy_accum = per_var_rmse_phy_accum + torch.square(output_phy - target_phy).mean(dim=(0, 1, 3, 4))
                     # Denoise before feeding back into the next rollout step
                     if self._denoise_mask is not None:
@@ -708,10 +712,12 @@ class trainer:
                         (input[:, 1:], input[:, 0:1]), dim=1
                     )  # shift the input
                     input[:, -1, :self.num_prognostic] = output[:, 0]
+                    if self.num_forcing > 0:
+                        input[:, -1, self.num_prognostic:self.num_prognostic + self.num_forcing] = target[:, j, self.num_prognostic:]
                     if self.ploss_model is not None:
                         ploss = 0.0
                         input_target = torch.cat(
-                            (input[:, :-1], target[:, j : j + 1]), dim=1
+                            (input[:, :-1], target[:, j : j + 1, :self.num_prognostic]), dim=1
                         )
                         ploss = (
                             ploss

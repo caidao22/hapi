@@ -22,14 +22,16 @@ def build_loss(config, device):
                      variable (non-None only when ``uncertainty_loss`` is enabled)
     """
     num_static = config.get("num_static", 0)
-    num_prognostic = config.get("num_prognostic", len(config["in_variables"]) - num_static)
+    num_forcing = config.get("num_forcing", 0)
+    num_prognostic = config.get("num_prognostic", len(config["in_variables"]) - num_forcing - num_static)
 
-    if "prior_weights" in config:
-        weights = torch.tensor(config["prior_weights"], device=device)
-        assert len(weights) == num_prognostic, (
-            f"prior_weights length ({len(weights)}) must equal "
+    prior_weights = config.get("prior_weights", None)
+    if prior_weights is not None:
+        assert len(prior_weights) >= num_prognostic, (
+            f"prior_weights length ({len(prior_weights)}) must be >= "
             f"num_prognostic ({num_prognostic})"
         )
+        weights = torch.tensor(prior_weights[:num_prognostic], device=device)
     else:
         weights = torch.ones(num_prognostic, device=device)
 
@@ -46,11 +48,11 @@ def build_loss(config, device):
     if uncertainty:
         init_log_vars = config.get("init_log_vars", None)
         if init_log_vars is not None:
-            assert len(init_log_vars) == num_prognostic, (
-                f"init_log_vars length ({len(init_log_vars)}) must equal "
+            assert len(init_log_vars) >= num_prognostic, (
+                f"init_log_vars length ({len(init_log_vars)}) must be >= "
                 f"num_prognostic ({num_prognostic})"
             )
-            log_vars = nn.Parameter(torch.tensor(init_log_vars, device=device, dtype=torch.float32))
+            log_vars = nn.Parameter(torch.tensor(init_log_vars[:num_prognostic], device=device, dtype=torch.get_default_dtype()))
         else:
             log_vars = nn.Parameter(torch.zeros(num_prognostic, device=device))
 
