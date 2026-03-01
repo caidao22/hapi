@@ -22,10 +22,34 @@ else
     echo "Resuming sweep: $SWEEP_ID"
 fi
 
-# Launch one wandb agent per GPU
-for GPU in $(seq 0 $((NUM_GPUS - 1))); do
-    echo "Launching agent on GPU $GPU"
-    python train_sweep.py --yaml_config $CONFIG --sweep_id $SWEEP_ID --gpu $GPU &
+# Per-node, per-GPU log files (avoids interleaved output)
+LOG_DIR="job_logs_sweep/${PBS_JOBID%%.*}"
+mkdir -p "$LOG_DIR"
+
+# Get unique node list
+NODES=($(sort -u "$PBS_NODEFILE"))
+echo "Nodes: ${NODES[*]}"
+
+launch_agents_on_node() {
+    local NODE=$1
+    for GPU in $(seq 0 $((NUM_GPUS - 1))); do
+        ssh "$NODE" "cd $PBS_O_WORKDIR && \
+            while true; do
+                echo \"\$(date): Launching agent on $NODE GPU $GPU\"
+                python train_sweep.py --yaml_config $CONFIG --sweep_id $SWEEP_ID --gpu $GPU
+                EXIT_CODE=\$?
+                if [ \$EXIT_CODE -eq 0 ]; then
+                    echo \"\$(date): $NODE GPU $GPU agent finished normally.\"
+                    break
+                fi
+                echo \"\$(date): $NODE GPU $GPU agent exited (\$EXIT_CODE), restarting...\"
+                sleep 5
+            done" > "$LOG_DIR/${NODE}_gpu${GPU}.log" 2>&1 &
+    done
+}
+
+for NODE in "${NODES[@]}"; do
+    launch_agents_on_node "$NODE"
 done
 
 wait

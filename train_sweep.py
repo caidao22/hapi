@@ -1,9 +1,6 @@
 import argparse
-from ruamel.yaml import YAML
 import os
-import torch
 import wandb
-from train import trainer
 
 # Supports running multiple wandb agents in parallel on a multi-GPU node.
 # Usage:
@@ -27,15 +24,17 @@ sweep_configuration = {
         "goal": "minimize",
         "name": "val_discharge_rmse",
     },
+    "run_cap": 224,
     "early_terminate": {"type": "hyperband", "min_iter": 5, "eta": 3},
     "parameters": {
-        "epochs": {"value": 20},
-        "patch_size": {"values": [1, 2, 4]},
+        "epochs": {"value": 50},
+        "patch_size": {"values": [2, 4]},
         "window_size": {"values": [4, 8]},
         "depths": {
-            "values": ["1 2", "1 3", "2 3", "3 3", "1 1 4", "1 2 4", "1 2 8", "2 2 4", "2 2 8", "2 3 8", "3 3 8"]
+            "values": ["1 1 4", "1 2 4", "1 2 8", "2 2 4", "2 2 8", "2 3 8", "3 3 8"]
         },
-        "embed_dim": {"values": [48, 96, 144, 192]},
+        "embed_dim": {"values": [48, 96, 192, 240]},
+        "model": {"values": ["swinv2", "swinrope"]},
     },
 }
 
@@ -43,6 +42,10 @@ if args.create_sweep:
     sweep_id = wandb.sweep(sweep=sweep_configuration, project="swin-flood-arch-sweep")
     print(f"SWEEP_ID={sweep_id}")
 else:
+    from ruamel.yaml import YAML
+    import torch
+    from train import trainer
+
     if args.sweep_id is None:
         # Create a new sweep and immediately run an agent
         sweep_id = wandb.sweep(sweep=sweep_configuration, project="swin-flood-arch-sweep")
@@ -58,9 +61,11 @@ else:
         yaml = YAML()
         config = yaml.load(stream)
     config["inputdir"] = "/lcrc/project/generative_hydrology/hongzh/5km_small"
+    config["outdir"] = "./sweep_workspace"
     config["date_range"] = "202302-202304"
-    config["batch_size"] = 12
+    # Use batch_size from config (default 8); 12 causes OOM for patch_size=2
     config["hot_start"] = False
+    config["save_checkpoint"] = False
     config["wandblogger"] = True
     config["wandb_project"] = "swin-flood-arch-sweep"
     # Disable mmapdir to avoid read-write conflicts between parallel agents
@@ -74,27 +79,63 @@ else:
     # exceed GPU memory. Instead of crashing the agent, we catch OOM, report
     # infinite loss so the Bayesian optimizer learns to avoid that region, and
     # free GPU memory before the next trial.
+    # Configs that will OOM on a 40GB GPU based on prior sweep data.
+    # Skip them immediately to avoid wasting time.
+    _OOM_CONSTRAINTS = [
+        lambda c: c["patch_size"] == 2 and c["embed_dim"] >= 256,
+    ]
+
     def safe_train():
         try:
+            # Init wandb run so sweep config is available for constraint check.
+            # tr.train() will skip its own init when it sees wandb.run is set.
+            run = wandb.init(
+                dir=config["outdir"],
+                project=config.get("wandb_project", "swin-flood"),
+            )
+            config["parameters"].update(run.config)
+
+            # Check for known-OOM configs before training
+            params = config["parameters"]
+            for constraint in _OOM_CONSTRAINTS:
+                if constraint(params):
+                    print(f"Skipping known-OOM config: patch={params['patch_size']} embed={params['embed_dim']}")
+                    wandb.log({"oom": True, "train_loss": float("inf"), "val_discharge_rmse": float("inf")})
+                    return
             tr.train()
+        except KeyboardInterrupt:
+            # wandb hyperband early termination sends SIGINT to stop the run.
+            # Treat this as a normal completion — metrics already logged.
+            print("Run stopped by wandb early termination (KeyboardInterrupt).")
         except Exception as e:
-            import traceback
-            # Check if OOM-related (direct or wrapped in another exception)
-            is_oom = isinstance(e, torch.cuda.OutOfMemoryError) or (
-                "out of memory" in str(e)
-            ) or isinstance(getattr(e, "__cause__", None), torch.cuda.OutOfMemoryError)
-            print(f"{'OOM' if is_oom else type(e).__name__}: skipping this config.")
-            traceback.print_exc()
-            wandb.log({"oom": True, "train_loss": float("inf"), "val_discharge_rmse": float("inf")})
+            # wandb hyperband sends SIGINT which, when it arrives inside
+            # PyTorch C++ code (e.g. torch.log1p), gets converted to a bare
+            # Exception with no message instead of KeyboardInterrupt.
+            # Detect this and treat it as early termination, not an error.
+            if type(e) is Exception and str(e) == "":
+                print("Run stopped by wandb early termination.")
+            else:
+                import traceback
+                is_oom = isinstance(e, torch.cuda.OutOfMemoryError) or (
+                    "out of memory" in str(e).lower()
+                ) or isinstance(getattr(e, "__cause__", None), torch.cuda.OutOfMemoryError)
+                print(f"{'OOM' if is_oom else type(e).__name__}: skipping this config.")
+                traceback.print_exc()
+                wandb.log({"oom": True})
+                wandb.finish()
+                if is_oom:
+                    # CUDA context is corrupted after OOM — kill the process so
+                    # the wrapper script can restart with a fresh CUDA context.
+                    # Must use os._exit() because wandb.agent() runs safe_train
+                    # in a multiprocessing.Process; sys.exit() may not suffice.
+                    os._exit(1)
         finally:
+            # Cleanup for non-OOM cases (OOM exits above).
             tr.model = None
             tr.optimizer = None
             tr.lr_scheduler = None
-            # Synchronize to clear any pending CUDA errors, then free memory.
-            torch.cuda.synchronize()
             torch.cuda.empty_cache()
-            # wandb.finish() is called in train() on success, but on OOM
-            # train() exits early, so finalize the run here.
+            import gc; gc.collect()
             wandb.finish()
 
     wandb.agent(sweep_id, function=safe_train)
