@@ -61,7 +61,6 @@ def _format_var_table(var_names, per_var_losses, prior_wt=None, unc_wt=None, log
     rmse_phy_vals = None
     if per_var_rmse_phy is not None:
         rmse_phy_vals = per_var_rmse_phy.cpu().numpy() if hasattr(per_var_rmse_phy, 'cpu') else per_var_rmse_phy
-
     name_w = max(len(n) for n in var_names)
     pad = ' ' * indent
 
@@ -679,7 +678,7 @@ class trainer:
         val_per_var_rmse_phy = []
         steps = self.config["steps"]
         denorm = self.val_dataloader.dataset._custom_denormalize
-        target_channels = self.val_dataloader.dataset._target_channels
+        prognostic_channels = self.val_dataloader.dataset._prognostic_channels
         with torch.no_grad():
             for i, (input, target, _) in enumerate(self.val_dataloader):
                 val_start = timeit.default_timer()
@@ -698,16 +697,23 @@ class trainer:
                     loss_scalar, per_var = self.criterion(output, target[:, j : j + 1, :self.num_prognostic])
                     loss = loss + loss_scalar
                     per_var_accum = per_var_accum + per_var
-                    # Physical-scale MSE (denormalized)
-                    output_phy = denorm(output[:, 0], target_channels).unsqueeze(1)
-                    target_phy = denorm(target[:, j, :self.num_prognostic], target_channels).unsqueeze(1)
-                    per_var_rmse_phy_accum = per_var_rmse_phy_accum + torch.square(output_phy - target_phy).mean(dim=(0, 1, 3, 4))
-                    # Denoise before feeding back into the next rollout step
+                    # Denoise before computing metrics and feeding back
                     if self._denoise_mask is not None:
                         output = torch.where(
                             self._denoise_mask & (output < self._denoise_threshold),
                             self._denoise_fill, output
                         )
+                    # Physical-scale MSE (denormalized) — prognostic variables only
+                    output_phy = denorm(output[:, 0], prognostic_channels).unsqueeze(1)
+                    target_phy = denorm(target[:, j, :self.num_prognostic], prognostic_channels).unsqueeze(1)
+                    if self.masks is not None:
+                        # Average only over unmasked (valid CONUS) pixels
+                        pmask = self.masks[:self.num_prognostic]  # (C, H, W)
+                        n_valid = pmask.sum(dim=(1, 2)).float()  # (C,)
+                        sq_err = torch.square(output_phy - target_phy) * pmask
+                        per_var_rmse_phy_accum = per_var_rmse_phy_accum + sq_err.sum(dim=(0, 1, 3, 4)) / (output_phy.shape[0] * n_valid)
+                    else:
+                        per_var_rmse_phy_accum = per_var_rmse_phy_accum + torch.square(output_phy - target_phy).mean(dim=(0, 1, 3, 4))
                     input = torch.cat(
                         (input[:, 1:], input[:, 0:1]), dim=1
                     )  # shift the input
