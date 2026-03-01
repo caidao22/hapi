@@ -3,6 +3,7 @@
 import torch
 import torch.nn as nn
 import torch.optim as optim
+import time
 import timeit
 import numpy as np
 import shutil
@@ -124,8 +125,8 @@ class trainer:
         start_idx, end_idx = [fvshape[0] * i // 100 for i in data_percentage_range]
         fvshape[0] = end_idx - start_idx
 
-        if ismain() and not os.path.exists(config["outdir"]):
-            os.makedirs(config["outdir"])
+        if ismain():
+            os.makedirs(config["outdir"], exist_ok=True)
         self.config["checkpoint_path"] = config["outdir"]  # add a new entry
         # Load static fields as 2D (H, W) arrays
         static_fields = []
@@ -379,7 +380,10 @@ class trainer:
 
     def train(self):
         if self.config["wandblogger"]:
-            if (
+            if wandb.run is not None:
+                # Already initialized (e.g. by sweep agent), reuse existing run
+                run = wandb.run
+            elif (
                 self.conn.isdistributed and self.conn.rank % 8 == 0
             ):  # culprit: wandb sweep does not work for multi-rank training since config parameters do not exist on some ranks
                 run = wandb.init(
@@ -498,9 +502,10 @@ class trainer:
                     "optimizer_state": self.optimizer.state_dict(),
                     "loss_params": self.loss_params.detach().cpu() if self.loss_params is not None else None,
                 }
-                self.save_checkpoint(
-                    state, is_best, filepath=self.config["checkpoint_path"]
-                )
+                if self.config.get("save_checkpoint", True):
+                    self.save_checkpoint(
+                        state, is_best, filepath=self.config["checkpoint_path"]
+                    )
             barrier()
         if self.config["wandblogger"]:
             wandb.finish()
@@ -511,7 +516,15 @@ class trainer:
         # cannot corrupt the existing checkpoint.
         tmpfile = modelfile + ".tmp"
         torch.save(state, tmpfile)
-        os.rename(tmpfile, modelfile)
+        for attempt in range(5):
+            try:
+                os.rename(tmpfile, modelfile)
+                break
+            except OSError:
+                if attempt < 4:
+                    time.sleep(1)
+                else:
+                    raise
         if is_best:
             shutil.copy(modelfile, filepath + "/model_best.pth.tar")
 
