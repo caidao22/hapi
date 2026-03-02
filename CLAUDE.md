@@ -1,0 +1,164 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project Summary
+
+Swin-Flood: a Swin Transformer V2 model for continental-scale flood forecasting over CONUS at 5 km / 24-hour resolution. Predicts 10 prognostic hydrological/meteorological variables autoregressively, with 2 static inputs (DEM, upstream area).
+
+## Common Commands
+
+### Training
+```bash
+# Single GPU
+python train.py --yaml_config config/singlestep_5km_24hr_12var_small.yaml
+
+# Multi-GPU (single node, 8 GPUs)
+torchrun --nproc_per_node=8 train.py --yaml_config config/singlestep_5km_24hr_12var.yaml
+
+# PBS cluster submission
+qsub scripts/run_lcrc.sh
+
+# Memory profiling
+python train.py --yaml_config config/singlestep_5km_24hr_12var_small.yaml --mem_prof
+
+# GPU time profiling (per-epoch CUDA event timing)
+python train.py --yaml_config config/singlestep_5km_24hr_12var_small.yaml --gpu_prof
+```
+
+### Hyperparameter Sweep
+```bash
+python train_sweep.py --create_sweep                    # create wandb sweep
+python train_sweep.py --sweep_id XXXX --gpu 0            # run single agent
+qsub scripts/run_lcrc_sweep.sh                           # run 8 agents on PBS
+SWEEP_ID=abc123 qsub scripts/run_lcrc_sweep.sh           # resume existing sweep
+```
+
+### Inference
+```python
+from ruamel.yaml import YAML
+from inference import inference
+config = YAML().load(open('config/singlestep_5km_24hr_12var.yaml'))
+infer = inference(config, None, data_percentage_range=(90, 100))
+predictions, targets, indices = infer.predict()
+```
+
+## Architecture Overview
+
+### Data Flow
+```
+Input numpy files (per-variable, T x H x W)
+  -> dataloader.py: MultiERA5Dataset with per-variable normalization (std/minmax/log1p/na)
+  -> train.py: trainer class orchestrates training loop
+  -> models/swin_transformer_v2.py or swin_transformer_rope.py: U-Net encoder-decoder
+  -> loss.py: per-variable loss with optional learned uncertainty weighting
+  -> Output: (B, 1, num_prognostic, H, W)
+```
+
+### Model (U-Net Swin Transformer)
+- **Encoder**: PatchEmbed -> N stages of BasicLayer with PatchMerging (2x downsample)
+- **Decoder**: N-1 stages of BasicLayer_up with PatchUnmerge (2x upsample) + skip connections
+- **Two variants**: `swinv2` (absolute position encoding) and `swinrope` (2D rotary position embeddings)
+- `num_heads` per stage is auto-computed as `len(in_variables) * 2^stage`
+- `depths` config string (e.g., `'2 2 4'`) determines number of stages and blocks per stage
+
+### Variable Layout
+Input has `in_variables` channels. First `num_prognostic` are predicted (output); last `num_static` are static inputs (DEM, upstream area) that pass through unchanged during rollout.
+
+### Training Loop (train.py)
+- Multi-step autoregressive rollout: predict, denoise, feed prediction back as input
+- Loss computed per step then averaged; denoising applied after loss (preserves gradient signal)
+- Loss accumulated on GPU via `loss.detach()` (no per-step `loss.item()` sync barrier), single `.item()` at epoch end
+- Epoch timer shows wall-clock time (includes data loading); `--gpu_prof` adds CUDA event-based GPU compute time
+- Two optimizer param groups: model params (with LR schedule) and uncertainty log-vars (fixed LR)
+- Learning rates scaled by `batch_size * world_size`
+- Checkpoints saved atomically (write .tmp then rename) to prevent corruption
+
+### Data Loading (dataloader.py)
+- DataLoaders use `num_workers=4, prefetch_factor=2, persistent_workers=True` to overlap data loading with GPU compute
+- Main bottleneck is per-channel normalization in `_custom_normalize()` — runs in worker processes
+
+### Normalization (dataloader.py)
+Per-variable transform specified by `custom_norm` list in config:
+- `std`: `(x - mean) / std`
+- `minmax`: `(x - min) / (max - min)`
+- `log1p`: `log(1 + x)` then standardize
+- `na`: no transform
+
+Statistics cached to `{inputdir}/normalization_stats.npz`.
+
+**Current normalization choices and data characteristics** (5km CONUS, 2005-2024):
+
+| # | Variable | Norm | Zero% | Skew | Max/Med | Notes |
+|---|----------|------|-------|------|---------|-------|
+| 0 | river_discharge | log1p | 48% | 35.6 | 153k x | Good — extreme skew, 5 orders of magnitude |
+| 1 | runoff_water_equivalent | std | 47% | 9.5 | 437x | Could benefit from log1p (heavy skew) |
+| 2 | snow_depth_water_equivalent | std | 63% | 56.8 | 580x | Could benefit from log1p (extreme skew) |
+| 3 | soil_wetness_index | minmax | 19% | -0.2 | 1.9x | Good — bounded [0,1], symmetric |
+| 4 | runoff | std | 23% | 12.3 | 720x | Could benefit from log1p (heavy skew) |
+| 5 | total_precipitation | std | 27% | 6.0 | 1.4k x | Could benefit from log1p (heavy skew) |
+| 6 | total_evaporation | std | 96% | 5.2 | 93x | Acceptable — 96% zeros make log1p impractical |
+| 7 | volumetric_soil_water | minmax | 20% | -0.1 | 2.5x | Good — bounded fraction, symmetric |
+| 8 | solar_radiation | std | 20% | 0.3 | 2.6x | Good — nearly symmetric |
+| 9 | 2m_temperature | std | 20% | -0.3 | 1.1x | Good — nearly Gaussian |
+| 10 | dem | std | 23% | — | 8.5x | Preprocessing clamps -999999 fill to 0; real terrain std ~668 |
+| 11 | uparea | log1p | 25% | 26.7 | 56k x | Good — 5 orders of magnitude |
+
+### Loss (loss.py)
+`build_loss()` returns `(criterion, log_vars)`. Criterion signature: `(output, target) -> (scalar, per_var_detached)`.
+- `prior_weights`: static per-variable importance weights
+- `uncertainty_loss`: learnable log-variance per variable (Gaussian for MSE, Laplacian for MAE)
+- Prior weights scale the entire per-variable term (data + regularizer), preserving the learned variance equilibrium
+
+### Distributed (distributed.py)
+- Auto-detects SLURM, torchrun, or JSM environment variables
+- Falls back to single-GPU silently if distributed init fails
+- `ismain()` guards logging/checkpointing; `islocalmain()` guards per-node file operations
+- `barrier()` wrapper has a bare `except: pass` — use `all_reduce_scalar()` for reliable synchronization
+
+## Config Structure (YAML)
+
+Key fields: `in_variables`, `num_prognostic`, `num_static`, `custom_norm`, `prior_weights`, `loss`, `uncertainty_loss`, `steps` (rollout length), `history_size`, `mmapdir` (local scratch for mmap copies), `hot_start`/`fine_tune`, `amp`.
+
+Model params nested under `parameters`: `model`, `patch_size`, `embed_dim`, `window_size`, `depths`, `gated_attn`, `use_fused_attn`, `use_checkpoint` (gradient checkpointing), LR schedule fields.
+
+## Hyperparameter Sweep (train_sweep.py)
+
+### Architecture
+- `wandb.agent()` spawns each run as a `multiprocessing.Process` (not a thread)
+- The `trainer` object (with dataloaders) is created **once** outside `safe_train()` and reused across runs; only the model, optimizer, and LR scheduler are recreated per run inside `tr.train()`
+- `mmapdir` is disabled (`config.pop("mmapdir", None)`) to avoid read-write conflicts between parallel agents sharing the same scratch files
+- `save_checkpoint` is disabled since sweep runs are short-lived
+- Sweep logs go to `job_logs_sweep/<JOBID>/<node>_gpu<N>.log` (per-GPU files to avoid interleaved output)
+
+### OOM Handling
+- Known-OOM configs (e.g., `patch_size=2 + embed_dim>=256`) are skipped immediately with `wandb.log({"oom": True, ...})` before training
+- Runtime OOM from `torch.cuda.OutOfMemoryError` triggers `os._exit(1)` because CUDA context is corrupted after OOM; `sys.exit(1)` does NOT work here since `wandb.agent()` runs `safe_train` in a `multiprocessing.Process` (and previously it was a thread where `sys.exit()` only killed the thread)
+- The wrapper script (`run_lcrc_sweep.sh`) detects non-zero exit codes and restarts the agent with a fresh CUDA context
+
+### Wandb Hyperband Early Termination
+- Config: `early_terminate: {type: hyperband, min_iter: 5, eta: 3}` — bands at epochs 5, 15, 45
+- When hyperband stops a run, wandb's `RunStatusChecker` (daemon thread inside the child process) sends **SIGINT** to the main thread via `signal.pthread_kill(main_thread, SIGINT)`. Separately, the parent agent process may send **SIGTERM** via `proc.terminate()`
+- When SIGINT arrives while PyTorch C++ code is executing (e.g., `torch.log1p`, tensor arithmetic in the dataloader), it gets converted to a **bare `Exception` with no message** instead of `KeyboardInterrupt`. This is a PyTorch C++ signal handling quirk
+- `safe_train()` detects this via `type(e) is Exception and str(e) == ""` and handles it as normal early termination, not an error
+- Without this detection, the bare Exception was misclassified as an error, `wandb.log({"oom": True})` was called (overwriting real metrics), and the next run would also fail immediately
+- There is no cooperative wandb API for training code to check if it should stop; wandb's design assumes the process will be killed externally
+
+### Sweep Config Gotchas
+- `batch_size` must come from the YAML config, not be hardcoded in `train_sweep.py` — previously `config["batch_size"] = 12` was overriding the config's `batch_size: 8`, causing widespread OOM for `patch_size=2` models
+- The sweep script uses `singlestep_5km_24hr_12var_small_newnorm.yaml`, not the default config
+- The OOM handler must NOT log `val_discharge_rmse: float("inf")` — this overwrites real metrics that were already logged during partial training. Only log `{"oom": True}`
+
+### Reading Sweep Logs
+- Per-GPU logs: `job_logs_sweep/<JOBID>/<node>_gpu<N>.log`
+- Older sweeps (before per-GPU logging) have interleaved output in `job_logs_sweep/<JOBID>.gpumgt1.OU`
+- To find runs with real results: look for `val_discharge_rmse` values that are not `inf`
+- "Run stopped by wandb early termination" = normal hyperband behavior, not an error
+- "`agent exited (<code>), restarting...`" = OOM recovery working correctly
+
+## Key Conventions
+
+- Data files: `{variable}_{step_interval_tag}_{date_range}.npy` with shape `(T, H, W)`
+- Masks: zero-padded regions outside CONUS are masked from loss
+- Denoising: predictions below half the nonzero minimum (in normalized space) are clamped to the normalized zero value
+- mlp_ratio: uniform `[4,4,4]` across stages converges faster than `[2,4,4]`; the memory savings from shrinking the first stage MLP are not worth the convergence cost
