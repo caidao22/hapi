@@ -37,7 +37,7 @@ def get_dataloaders(
     # MultiERA5Dataset which indexes as data_array[c][t, ...].
     is_multi = isinstance(data_array, (list, tuple))
     if not is_multi:
-        data_array = np.swapaxes(data_array, 0, 1)  # (C, T, ...) -> (T, C, ...)
+        data_array = np.ascontiguousarray(np.swapaxes(data_array, 0, 1))  # (C, T, ...) -> (T, C, ...)
     if is_multi:
         train_ds = MultiERA5Dataset(
             [da[: int(da.shape[0] * split[0])] for da in data_array],
@@ -78,6 +78,9 @@ def get_dataloaders(
         shuffle=(train_sampler is None),
         sampler=train_sampler,
         pin_memory=torch.cuda.is_available(),
+        num_workers=2,
+        prefetch_factor=2,
+        persistent_workers=True,
     )
 
     if split[1] > 0:
@@ -146,6 +149,9 @@ def get_dataloaders(
             shuffle=False,  # no need to shuffle for validation
             sampler=val_sampler,
             pin_memory=torch.cuda.is_available(),
+            num_workers=2,
+            prefetch_factor=2,
+            persistent_workers=True,
         )
     else:
         val_ds = None
