@@ -591,11 +591,16 @@ class trainer:
                     del self.optimizer.state[self.loss_params]
 
     def train_one_epoch(self, epoch):
-        tr_time = 0
-        tr_loss = []
+        epoch_start = timeit.default_timer()
+        tr_loss_sum = torch.tensor(0.0, device=self.device)
+        tr_loss_count = 0
+        track_gpu = getattr(self.args, "gpu_prof", False)
+        gpu_events = [] if track_gpu else None
         steps = self.config["steps"]
         for i, (input, target, _) in enumerate(self.train_dataloader):
-            tr_start = timeit.default_timer()
+            if track_gpu:
+                ev_start = torch.cuda.Event(enable_timing=True)
+                ev_start.record()
             input, target = input.to(self.device), target.to(self.device)
             if self.masks is not None:
                 target = target * self.masks[:self.num_prognostic + self.num_forcing]
@@ -648,9 +653,12 @@ class trainer:
             amp_ctx.__exit__(None, None, None)
             loss.backward()
             self.optimizer.step()
-            tr_loss.append(loss.item())
-            tr_end = timeit.default_timer()
-            tr_time += tr_end - tr_start
+            tr_loss_sum += loss.detach()
+            tr_loss_count += 1
+            if track_gpu:
+                ev_end = torch.cuda.Event(enable_timing=True)
+                ev_end.record()
+                gpu_events.append((ev_start, ev_end))
             if ismain() and (i == 0 or (i + 1) % self.print_rate == 0):
                 wt_info = ""
                 step_w = len(str(len(self.train_dataloader)))
@@ -675,13 +683,23 @@ class trainer:
                 # cosine/warmup schedule or scale with batch size / world size.
                 if self.loss_params is not None:
                     self.optimizer.param_groups[1]["lr"] = self.uncertainty_lr
-        logs = {"loss": np.mean(tr_loss)}
+        epoch_time = timeit.default_timer() - epoch_start
+        avg_loss = (tr_loss_sum / tr_loss_count).item()
+        logs = {"loss": avg_loss}
         if ismain():
-            print(
-                "── Train Epoch %5d  │  time: %7.1fs  │  avg loss: %.2e"
-                % (epoch + 1, tr_time, np.mean(tr_loss))
-            )
-        return tr_time, logs
+            if track_gpu:
+                # .item() above syncs CUDA; now we can query event elapsed times
+                gpu_time = sum(s.elapsed_time(e) for s, e in gpu_events) / 1000.0
+                print(
+                    "── Train Epoch %5d  │  time: %7.1fs (gpu: %5.1fs)  │  avg loss: %.2e"
+                    % (epoch + 1, epoch_time, gpu_time, avg_loss)
+                )
+            else:
+                print(
+                    "── Train Epoch %5d  │  time: %7.1fs  │  avg loss: %.2e"
+                    % (epoch + 1, epoch_time, avg_loss)
+                )
+        return epoch_time, logs
 
     def validate_one_epoch(self, epoch):
         val_time = 0
@@ -799,6 +817,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--yaml_config", default="./config/singlestep.yaml", type=str)
     parser.add_argument("--mem_prof", action="store_true", help="memory profiling mode")
+    parser.add_argument("--gpu_prof", action="store_true", help="track per-epoch GPU compute time")
     args = parser.parse_args()
 
     with open(os.path.abspath(args.yaml_config)) as stream:
