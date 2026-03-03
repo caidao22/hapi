@@ -10,7 +10,7 @@ import wandb
 
 parser = argparse.ArgumentParser()
 parser.add_argument(
-    "--yaml_config", default="./config/singlestep_5km_24hr_12var_small.yaml", type=str
+    "--yaml_config", default="./config/singlestep_5km_24hr_12var_sweep.yaml", type=str
 )
 parser.add_argument("--gpu", type=int, default=0, help="GPU device index")
 parser.add_argument("--create_sweep", action="store_true", help="Create sweep and print ID, then exit")
@@ -27,14 +27,14 @@ sweep_configuration = {
     "run_cap": 224,
     "early_terminate": {"type": "hyperband", "min_iter": 5, "eta": 3},
     "parameters": {
-        "epochs": {"value": 50},
+        "epochs": {"value": 20},
         "patch_size": {"values": [2, 4]},
         "window_size": {"values": [4, 8]},
         "depths": {
             "values": ["1 1 4", "1 2 4", "1 2 8", "2 2 4", "2 2 8", "2 3 8", "3 3 8"]
         },
         "embed_dim": {"values": [48, 96, 192, 240]},
-        "model": {"values": ["swinv2", "swinrope"]},
+        # "model": {"values": ["swinv2", "swinrope"]},
     },
 }
 

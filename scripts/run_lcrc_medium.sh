@@ -1,9 +1,11 @@
 #!/bin/bash --login
-#PBS -N swin-flood
+#PBS -N swin-flood-medium
 #PBS -A generative_hydrology
-#PBS -l select=2:ngpus=8
+#PBS -l select=1:ngpus=8
 #PBS -j oe
-#PBS -l walltime=00:25:00
+#PBS -o job_logs_medium_forcing/
+#PBS -l walltime=4:00:00
+#PBS -q backfill
 
 cd $PBS_O_WORKDIR
 
@@ -26,7 +28,7 @@ else
     TORCHRUN_OPT="--rdzv-id=$PBS_JOBID --rdzv-backend=c10d --rdzv-endpoint=$MASTER_NODE"
 fi
 
-CMD="torchrun --nnodes=$NNODES --nproc_per_node=$NUM_TRAINERS $TORCHRUN_OPT ./train.py --yaml_config config/singlestep_6hr_dem.yaml"
+CMD="torchrun --nnodes=$NNODES --nproc_per_node=$NUM_TRAINERS $TORCHRUN_OPT ./train.py --yaml_config config/singlestep_5km_24hr_12var_medium.yaml"
 echo $CMD
 # Launch on every node, use ssh for remote nodes
 for NODE in $ALL_NODES; do

@@ -79,7 +79,7 @@ def get_dataloaders(
         sampler=train_sampler,
         pin_memory=torch.cuda.is_available(),
         num_workers=2,
-        prefetch_factor=2,
+        prefetch_factor=1,
         persistent_workers=True,
     )
 
@@ -150,7 +150,7 @@ def get_dataloaders(
             sampler=val_sampler,
             pin_memory=torch.cuda.is_available(),
             num_workers=2,
-            prefetch_factor=2,
+            prefetch_factor=1,
             persistent_workers=True,
         )
     else:

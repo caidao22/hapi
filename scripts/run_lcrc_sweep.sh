@@ -10,7 +10,7 @@
 cd $PBS_O_WORKDIR
 
 NUM_GPUS=8
-CONFIG="./config/singlestep_5km_24hr_12var_small_newnorm.yaml"
+CONFIG="./config/singlestep_5km_24hr_12var_sweep.yaml"
 
 # Resume an existing sweep by setting SWEEP_ID before submitting, e.g.:
 #   SWEEP_ID=abc123 qsub scripts/run_lcrc_sweep.sh

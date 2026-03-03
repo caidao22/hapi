@@ -1,13 +1,15 @@
-  group: multivar_5km_24hr_dt1_lcrc_gated_feb19_small
+  group: multivar_5km_24hr_dt1_lcrc_gated_mar01_small
   steps: 1
   step_interval_tag: 24hr
-  batch_size: 12
+  batch_size: 8
   in_variables: ['river_discharge_in_the_last_24_hours', 'runoff_water_equivalent', 'snow_depth_water_equivalent', 'soil_wetness_index', 'runoff', 'total_precipitation', 'total_evaporation', 'volumetric_soil_water_layer_1', 'surface_solar_radiation_downwards', '2m_temperature', 'dem', 'uparea']
-  num_prognostic: 10  # output = first N variables from in_variables
+  num_prognostic: 4  # output = first N variables from in_variables
+  num_forcing: 6
+  num_static: 2
   inputdir: /lcrc/project/generative_hydrology/hongzh/5km
   date_range: '2005-2024'
   #outdir: ./multivar_5km_24hr_dt1_lcrc_dec05
-  outdir: multivar_5km_24hr_dt1_lcrc_gated_feb19_small
+  outdir: multivar_5km_24hr_dt1_lcrc_gated_mar01_small
   hot_start: true
   fine_tune: false
   wandblogger: false
@@ -17,8 +19,6 @@
   init_log_vars: [-1.24, -2.23, -2.09, -3.21, -7.70, -6.37, -2.52, -3.24, -0.83, -2.34]
   #### Optional ####
   mmapdir: /scratch
-  num_static: 2
-  num_forcing: 0
   # prior_weights: [1.0, 0.14, 50, 0.06, 0.17, 0.14, 250, 0.04, 0.04, 0.04]
   prior_weights: [5.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
   # custom_norm: ['log1p', 'std', 'minmax', 'std', 'std', 'std', 'minmax', 'std', 'std', 'std', 'std', 'std']
@@ -29,9 +29,9 @@
   parameters:
     model: swinrope # swinv2 or swinrope. swinv2 uses ape. swinrope uses rope 
     patch_size: 2
-    embed_dim: 96
+    embed_dim: 192
     window_size: 8
-    depths: '2 2 4'
+    depths: '1 2 4'
     epochs: 18000
     warmup_epochs: 2
     weight_decay: 1e-8 # unused
