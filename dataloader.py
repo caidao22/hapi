@@ -29,6 +29,8 @@ def get_dataloaders(
     dates=None,
     masks=None,
     stats_path=None,
+    num_workers=2,
+    persistent_workers=True,
 ):
     if custom_norm is None:
         custom_norm = []
@@ -78,9 +80,9 @@ def get_dataloaders(
         shuffle=(train_sampler is None),
         sampler=train_sampler,
         pin_memory=torch.cuda.is_available(),
-        num_workers=2,
-        prefetch_factor=1,
-        persistent_workers=True,
+        num_workers=num_workers,
+        prefetch_factor=1 if num_workers > 0 else None,
+        persistent_workers=persistent_workers and num_workers > 0,
     )
 
     if split[1] > 0:
