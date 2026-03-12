@@ -120,7 +120,7 @@ class inference(trainer):
         # set up normalization method for each variable
         custom_norm = config.get("custom_norm") or []
         self.history_size = config.get("history_size", 2)
-        _, self.test_dataloader, _, _ = get_dataloaders(
+        self.test_dataloader, _, _, _ = get_dataloaders(
             config["batch_size"],
             data_array,
             num_prognostic=self.num_prognostic,
@@ -128,8 +128,7 @@ class inference(trainer):
             static_fields=static_fields if self.num_static > 0 else None,
             custom_norm=custom_norm,
             device=self.device,
-            # split=(1, 0), # put all data into the train_loader (the first arg returned)
-            split=(0.9, 0.1),  # same as training
+            split=(1, 0),  # put all loaded data into the test loader
             history_size=self.history_size,
             masks=self.masks.to("cpu"),
             steps=config["steps"],
@@ -138,6 +137,7 @@ class inference(trainer):
             ],  # 3 corresponds to 6hr interval for 2-hourly data; 1 corresponds to 24hr interval for daily data
             dates=date,
             stats_path=f"{config['inputdir']}/normalization_stats.npz",  # load stats saved during training
+            num_workers=0,
         )
         print(
             "finished creating test dataset for the time from",
