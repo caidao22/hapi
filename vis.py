@@ -17,7 +17,7 @@ import numpy as np
 
 def plot_prediction(
     input, output, target, lon, lat, dates, diff=False, varname="unknown",
-    savepath=None,
+    savepath=None, mask=None,
 ):
     """Plot model input, output, and target for one variable on geographical maps.
 
@@ -39,6 +39,8 @@ def plot_prediction(
         diff:    if True, plot difference from input instead of raw fields
         varname: variable name used for title and default filename
         savepath: output file path; defaults to '{varname}_step{step}.png'
+        mask:    (H, W) boolean array; True = valid pixel, False = padding.
+                 Masked pixels become transparent so the white background shows.
     """
     steps = output.shape[0]
     assert dates.size == steps, "Dates length must match the number of steps"
@@ -49,6 +51,12 @@ def plot_prediction(
     cmap = cmaps.WhiteBlueGreenYellowRed
     cmap = cmaps.deep
     cmapdiff = cmaps.w_ymiddle1
+
+    def _apply_mask(data):
+        """Mask padding pixels so they render as transparent."""
+        if mask is not None:
+            return np.ma.masked_where(~mask, data)
+        return data
 
     for step in range(steps):
         # Compute color scale from nonzero values in the input
@@ -89,21 +97,21 @@ def plot_prediction(
 
         # --- Panel (a): Model input (last element in the history sequence) ---
         ax = axs[0]
-        ax.add_feature(
-            cfeature.LAND, facecolor="#f0e6c8", edgecolor="0.3", linewidth=0.2
-        )
-        ax.add_feature(cfeature.STATES, linewidth=0.1)
-        ax.add_feature(cfeature.RIVERS, linewidth=0.3, edgecolor="steelblue")
         ax.set_extent(extent, crs=proj)
         im = ax.imshow(
-            input[-1],
+            _apply_mask(input[-1]),
             cmap=cmap,
             vmin=_min,
             vmax=_max,
             extent=extent,
             transform=proj,
             norm=norm,
+            zorder=1,
         )
+        ax.add_feature(cfeature.LAND, facecolor="white", edgecolor="none", zorder=0)
+        ax.add_feature(cfeature.COASTLINE, linewidth=0.5, edgecolor="0.2", zorder=2)
+        ax.add_feature(cfeature.STATES, linewidth=0.2, edgecolor="0.4", zorder=3)
+        ax.add_feature(cfeature.RIVERS, linewidth=0.3, edgecolor="steelblue", zorder=4)
         ax.set_title(f"Model Input [last element in the sequence]\n", fontsize=16)
         ax.text(0.02, 0.98, panel_labels[0], transform=ax.transAxes,
                 fontsize=14, fontweight='bold', va='top',
@@ -144,21 +152,17 @@ def plot_prediction(
         # --- Panel (b): Ground truth ---
         # In diff mode, shows (target - input) to highlight the change
         ax = axs[1]
-        ax.add_feature(
-            cfeature.LAND, facecolor="#f0e6c8", edgecolor="0.3", linewidth=0.2
-        )
-        ax.add_feature(cfeature.STATES, linewidth=0.1)
-        ax.add_feature(cfeature.RIVERS, linewidth=0.3, edgecolor="steelblue")
         ax.set_extent(extent, crs=proj)
         if diff:
             im = ax.imshow(
-                target[step] - input[-1],
+                _apply_mask(target[step] - input[-1]),
                 cmap=cmapdiff,
                 vmin=_mindiff,
                 vmax=_maxdiff,
                 extent=extent,
                 transform=proj,
                 norm=normdiff,
+                zorder=1,
             )
             ax.set_title(
                 f'Ground Truth - Input (Lead Time = {24*(step+1)} hrs)\n {dates[step].astype("datetime64[h]")}',
@@ -166,18 +170,23 @@ def plot_prediction(
             )
         else:
             im = ax.imshow(
-                target[step],
+                _apply_mask(target[step]),
                 cmap=cmap,
                 vmin=_min,
                 vmax=_max,
                 extent=extent,
                 transform=proj,
                 norm=norm,
+                zorder=1,
             )
             ax.set_title(
                 f'Ground Truth (Lead Time = {24*(step+1)} hrs)\n {dates[step].astype("datetime64[h]")}',
                 fontsize=16,
             )
+        ax.add_feature(cfeature.LAND, facecolor="white", edgecolor="none", zorder=0)
+        ax.add_feature(cfeature.COASTLINE, linewidth=0.5, edgecolor="0.2", zorder=2)
+        ax.add_feature(cfeature.STATES, linewidth=0.2, edgecolor="0.4", zorder=3)
+        ax.add_feature(cfeature.RIVERS, linewidth=0.3, edgecolor="steelblue", zorder=4)
         ax.text(0.02, 0.98, panel_labels[1], transform=ax.transAxes,
                 fontsize=14, fontweight='bold', va='top',
                 bbox=dict(facecolor='white', edgecolor='none', alpha=0.7))
@@ -216,21 +225,17 @@ def plot_prediction(
         # --- Panel (c): Model prediction ---
         # In diff mode, shows (prediction - input) to highlight the predicted change
         ax = axs[2]
-        ax.add_feature(
-            cfeature.LAND, facecolor="#f0e6c8", edgecolor="0.3", linewidth=0.2
-        )
-        ax.add_feature(cfeature.STATES, linewidth=0.1)
-        ax.add_feature(cfeature.RIVERS, linewidth=0.3, edgecolor="steelblue")
         ax.set_extent(extent, crs=proj)
         if diff:
             im = ax.imshow(
-                output[step] - input[-1],
+                _apply_mask(output[step] - input[-1]),
                 cmap=cmapdiff,
                 vmin=_mindiff,
                 vmax=_maxdiff,
                 extent=extent,
                 transform=proj,
                 norm=normdiff,
+                zorder=1,
             )
             ax.set_title(
                 f'Model Prediction - Input (Lead Time = {24*(step+1)} hrs)\n {dates[step].astype("datetime64[h]")}',
@@ -238,18 +243,23 @@ def plot_prediction(
             )
         else:
             im = ax.imshow(
-                output[step],
+                _apply_mask(output[step]),
                 cmap=cmap,
                 vmin=_min,
                 vmax=_max,
                 extent=extent,
                 transform=proj,
                 norm=norm,
+                zorder=1,
             )
             ax.set_title(
                 f'Model Prediction (Lead Time = {24*(step+1)} hrs)\n {dates[step].astype("datetime64[h]")}',
                 fontsize=16,
             )
+        ax.add_feature(cfeature.LAND, facecolor="white", edgecolor="none", zorder=0)
+        ax.add_feature(cfeature.COASTLINE, linewidth=0.5, edgecolor="0.2", zorder=2)
+        ax.add_feature(cfeature.STATES, linewidth=0.2, edgecolor="0.4", zorder=3)
+        ax.add_feature(cfeature.RIVERS, linewidth=0.3, edgecolor="steelblue", zorder=4)
         ax.text(0.02, 0.98, panel_labels[2], transform=ax.transAxes,
                 fontsize=14, fontweight='bold', va='top',
                 bbox=dict(facecolor='white', edgecolor='none', alpha=0.7))
@@ -395,9 +405,8 @@ def plot_hydrographs(pred_ts, target_ts, dates, station_ids, savepath=None):
         ax = axs[r, c]
         nse = _nse(pred_ts[j], target_ts[j])
         kge = _kge(pred_ts[j], target_ts[j])
-        # Observed: solid black; Predicted: dashed blue (distinguishable in grayscale)
-        ax.plot(dates_plot, target_ts[j], color='k', linewidth=1.2, label='Observed')
-        ax.plot(dates_plot, pred_ts[j], color='tab:blue', linewidth=1.0,
+        ax.plot(dates_plot, target_ts[j], color='tab:blue', linewidth=1.2, label='Observed')
+        ax.plot(dates_plot, pred_ts[j], color='tab:red', linewidth=1.0,
                 linestyle='--', alpha=0.85, label='Predicted')
         ax.set_ylim(bottom=0)  # discharge is non-negative
         # Panel label (a), (b), ... in top-left corner
@@ -460,25 +469,6 @@ def plot_severity_map(severity_list, dates=None, return_levels=None, titles=None
     panel_labels = list(string.ascii_lowercase)
     for i in range(ndays):
         ax = axs[0, i]
-        ax.add_feature(
-            cfeature.LAND, facecolor="#f0e6c8", edgecolor="0.3", linewidth=0.2
-        )
-        ax.add_feature(cfeature.STATES, linewidth=0.1)
-        ax.add_feature(cfeature.RIVERS, linewidth=0.3, edgecolor="steelblue")
-        # Panel title: use explicit titles if provided, otherwise fall back to dates
-        if titles is not None:
-            ax.set_title(titles[i], fontsize=14)
-        elif dates is not None:
-            if dates.ndim > 1:
-                idate = dates[0, i]
-            elif dates.ndim == 1:
-                idate = dates[i]
-            else:
-                idate = dates
-            ax.set_title(f"{idate.astype('datetime64[h]')}", fontsize=14)
-        ax.text(0.02, 0.98, f"({panel_labels[i]})", transform=ax.transAxes,
-                fontsize=14, fontweight='bold', va='top',
-                bbox=dict(facecolor='white', edgecolor='none', alpha=0.7))
         severity = severity_list[i]
         if return_levels is None:
             # Auto-detect unique severity levels from the data (ignoring zeros/NaNs)
@@ -494,20 +484,42 @@ def plot_severity_map(severity_list, dates=None, return_levels=None, titles=None
         norm = mcolors.BoundaryNorm(boundaries=boundaries, ncolors=cmap.N)
         # Mask zero/NaN pixels (no exceedance) so background shows through
         severity_masked = severity.where(~np.isnan(severity) & (severity != 0))
+        sev_extent = [
+            float(severity.lon[0]),
+            float(severity.lon[-1]),
+            float(severity.lat[-1]),
+            float(severity.lat[0]),
+        ]
         im = ax.imshow(
             severity_masked.values,
-            extent=[
-                float(severity.lon[0]),
-                float(severity.lon[-1]),
-                float(severity.lat[-1]),
-                float(severity.lat[0]),
-            ],
+            extent=sev_extent,
             transform=ccrs.PlateCarree(),
             cmap=cmap,
             norm=norm,
             origin="upper",
             interpolation="nearest",
+            zorder=1,
         )
+        # Draw geographic features on top of the raster so they remain visible
+        ax.add_feature(cfeature.LAND, facecolor="white", edgecolor="none", zorder=0)
+        ax.add_feature(cfeature.COASTLINE, linewidth=0.5, edgecolor="0.2", zorder=2)
+        ax.add_feature(cfeature.STATES, linewidth=0.2, edgecolor="0.4", zorder=3)
+        ax.add_feature(cfeature.RIVERS, linewidth=0.3, edgecolor="steelblue", zorder=4)
+        ax.set_extent(sev_extent, crs=ccrs.PlateCarree())
+        # Panel title: use explicit titles if provided, otherwise fall back to dates
+        if titles is not None:
+            ax.set_title(titles[i], fontsize=14)
+        elif dates is not None:
+            if dates.ndim > 1:
+                idate = dates[0, i]
+            elif dates.ndim == 1:
+                idate = dates[i]
+            else:
+                idate = dates
+            ax.set_title(f"{idate.astype('datetime64[h]')}", fontsize=14)
+        ax.text(0.02, 0.98, f"({panel_labels[i]})", transform=ax.transAxes,
+                fontsize=14, fontweight='bold', va='top',
+                bbox=dict(facecolor='white', edgecolor='none', alpha=0.7))
         cbar = plt.colorbar(
             im,
             ax=ax,
