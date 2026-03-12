@@ -9,6 +9,7 @@ import numpy as np
 import shutil
 import argparse
 from ruamel.yaml import YAML
+import math
 import os
 import wandb
 
@@ -402,16 +403,11 @@ class trainer:
             self.config["parameters"].update(
                 run.config
             )  # wandb sweep config may override run.config
-        # scale the learning rate for DDP
-        self.config["parameters"]["base_lr"] = (
-            self.config["batch_size"] * self.conn.world_size * self.base_lr
-        )
-        self.config["parameters"]["warmup_lr"] = (
-            self.config["batch_size"] * self.conn.world_size * self.warmup_lr
-        )
-        self.config["parameters"]["min_lr"] = (
-            self.config["batch_size"] * self.conn.world_size * self.min_lr
-        )
+        # scale the learning rate for DDP (sqrt scaling for AdamW)
+        lr_scale = math.sqrt(self.config["batch_size"] * self.conn.world_size)
+        self.config["parameters"]["base_lr"] = lr_scale * self.base_lr
+        self.config["parameters"]["warmup_lr"] = lr_scale * self.warmup_lr
+        self.config["parameters"]["min_lr"] = lr_scale * self.min_lr
         self.current_epoch = 0
         self.best_val_metric = float("inf")
         self.model = self.get_model()
