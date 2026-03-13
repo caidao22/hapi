@@ -282,6 +282,10 @@ class trainer:
         )  # frequency of printing the details
         # Choose variables for loss calculations
         self.criterion, self.loss_params = build_loss(config, self.device)
+        if self.loss_params is not None and config.get("fine_tune", False):
+            # Freeze uncertainty weights during finetuning: forces the model to
+            # reduce multi-step rollout error rather than inflating σ² to absorb it
+            self.loss_params.requires_grad_(False)
         # Precompute denoising thresholds for vectorized application
         self._denoise_mask = None
         ds = self.train_dataloader.dataset
@@ -626,51 +630,60 @@ class trainer:
             self.optimizer.zero_grad()
             amp_ctx = torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=self.use_amp)
             amp_ctx.__enter__()
-            loss = 0
+            per_var_steps = [] if ismain() and i == 0 else None
+            # Pushforward trick: intermediate rollout steps are detached so
+            # gradients only flow through the final step.  We avoid
+            # torch.no_grad() because it corrupts the autocast weight cache
+            # that gradient checkpointing relies on during recomputation.
+            # Detach frees each intermediate graph immediately, keeping peak
+            # memory at ~1 forward/backward pass.
             for j in range(steps):  # multistep rollout
+                is_last_step = (j == steps - 1)
                 output = self.model(input)  # input [B T C H W]
                 if self.masks is not None:
                     output = output * self.masks[:self.num_prognostic]
-                loss_scalar, per_var = self.criterion(output, target[:, j : j + 1, :self.num_prognostic])
-                loss = loss + loss_scalar
-                if ismain() and (i == 0 or (i + 1) % self.print_rate == 0):
-                    if i == 0:
-                        # Full table at first step of each epoch
-                        prior_wt = torch.tensor(self.config["prior_weights"]) if "prior_weights" in self.config else None
-                        unc_wt = torch.exp(-self.loss_params).detach() if self.loss_params is not None else None
-                        log_var = self.loss_params.detach() if self.loss_params is not None else None
-                        print('\n' + _format_var_table(
-                            self.out_variables, per_var,
-                            prior_wt=prior_wt, unc_wt=unc_wt, log_var=log_var,
-                        ))
-                # Denoise before feeding back into the next rollout step
-                # (applied after loss so the model gets full gradient signal)
-                if self._denoise_mask is not None:
-                    output = torch.where(
-                        self._denoise_mask & (output < self._denoise_threshold),
-                        self._denoise_fill, output
-                    )
-                input = torch.cat(
-                    (input[:, 1:], input[:, 0:1]), dim=1
-                )  # shift the input
-                input[:, -1, :self.num_prognostic] = output[:, 0]
-                if self.num_forcing > 0:
-                    input[:, -1, self.num_prognostic:self.num_prognostic + self.num_forcing] = target[:, j, self.num_prognostic:]
-                if self.ploss_model is not None:
-                    ploss = 0.0
-                    input_target = torch.cat(
-                        (input[:, :-1], target[:, j : j + 1, :self.num_prognostic]), dim=1
-                    )
-                    ploss = (
-                        ploss
-                        + self.ploss_model(input, input_target)
-                        * self.config["perceptual_loss"]
-                    )
-            loss = loss / steps
-            if self.ploss_model is not None:
-                loss = loss + ploss
-            amp_ctx.__exit__(None, None, None)
+                if is_last_step:
+                    # Loss on the final rollout step only.  No denoising here:
+                    # the loss sees raw output for full gradient signal, and
+                    # there is no feed-back after the last step.
+                    loss, per_var = self.criterion(output, target[:, j : j + 1, :self.num_prognostic])
+                    if per_var_steps is not None:
+                        per_var_steps.append(per_var.detach())
+                    if self.ploss_model is not None:
+                        input_target = torch.cat(
+                            (input[:, :-1], target[:, j : j + 1, :self.num_prognostic]), dim=1
+                        )
+                        loss = loss + self.ploss_model(input, input_target) * self.config["perceptual_loss"]
+                else:
+                    # Detach to stop gradients — frees the intermediate graph
+                    output = output.detach()
+                    if per_var_steps is not None:
+                        _, per_var = self.criterion(output, target[:, j : j + 1, :self.num_prognostic])
+                        per_var_steps.append(per_var)
+                    # Denoise before feeding back (matches inference pipeline)
+                    if self._denoise_mask is not None:
+                        output = torch.where(
+                            self._denoise_mask & (output < self._denoise_threshold),
+                            self._denoise_fill, output
+                        )
+                    input = torch.cat(
+                        (input[:, 1:], input[:, 0:1]), dim=1
+                    )  # shift the input
+                    input[:, -1, :self.num_prognostic] = output[:, 0]
+                    if self.num_forcing > 0:
+                        input[:, -1, self.num_prognostic:self.num_prognostic + self.num_forcing] = target[:, j, self.num_prognostic:]
+            if per_var_steps:
+                prior_wt = torch.tensor(self.config["prior_weights"]) if "prior_weights" in self.config else None
+                unc_wt = torch.exp(-self.loss_params).detach() if self.loss_params is not None else None
+                log_var = self.loss_params.detach() if self.loss_params is not None else None
+                print('\n' + _format_var_table(
+                    self.out_variables, per_var_steps,
+                    prior_wt=prior_wt, unc_wt=unc_wt, log_var=log_var,
+                ))
+            # backward must run inside autocast so that gradient checkpointing
+            # recomputes activations under the same dtype context as forward
             loss.backward()
+            amp_ctx.__exit__(None, None, None)
             self.optimizer.step()
             tr_loss_sum += loss.detach()
             tr_loss_count += 1
