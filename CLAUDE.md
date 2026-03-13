@@ -16,8 +16,10 @@ python train.py --yaml_config config/singlestep_5km_24hr_12var_small.yaml
 # Multi-GPU (single node, 8 GPUs)
 torchrun --nproc_per_node=8 train.py --yaml_config config/singlestep_5km_24hr_12var.yaml
 
-# PBS cluster submission
-qsub scripts/run_lcrc.sh
+# PBS cluster submission (unified script, pass VARIANT)
+qsub -v VARIANT=small scripts/run_lcrc.sh
+qsub -v VARIANT=small_multistepfinetune scripts/run_lcrc.sh
+qsub -l select=1:ngpus=8:vnode=gpu5 -v VARIANT=large scripts/run_lcrc.sh
 
 # Memory profiling
 python train.py --yaml_config config/singlestep_5km_24hr_12var_small.yaml --mem_prof
@@ -66,16 +68,18 @@ Input numpy files (per-variable, T x H x W)
 Input has `in_variables` channels. First `num_prognostic` are predicted (output); last `num_static` are static inputs (DEM, upstream area) that pass through unchanged during rollout.
 
 ### Training Loop (train.py)
-- Multi-step autoregressive rollout: predict, denoise, feed prediction back as input
-- Loss computed per step then averaged; denoising applied after loss (preserves gradient signal)
+- Multi-step autoregressive rollout uses the pushforward trick: intermediate steps run with `torch.no_grad()`, only the final step is differentiated. Memory stays constant regardless of rollout length
+- Loss computed on the final rollout step only; denoising applied at intermediate steps before feed-back (matches inference), not at the last step (preserves full gradient signal)
+- Training table shows per-variable loss for each rollout step (single column for `steps=1`, one column per step for `steps>1`)
+- Validation reports per-step physical RMSE; `val_discharge_rmse` is the average across steps, `val_discharge_rmse_step1` is logged separately when `steps>1` for comparison with single-step training
 - Loss accumulated on GPU via `loss.detach()` (no per-step `loss.item()` sync barrier), single `.item()` at epoch end
 - Epoch timer shows wall-clock time (includes data loading); `--gpu_prof` adds CUDA event-based GPU compute time
-- Two optimizer param groups: model params (with LR schedule) and uncertainty log-vars (fixed LR)
-- Learning rates scaled by `batch_size * world_size`
+- Two optimizer param groups: model params (with LR schedule) and uncertainty log-vars (fixed LR). When `fine_tune: true`, uncertainty log-vars are frozen (`requires_grad=False`) so the model is forced to reduce multi-step rollout error rather than re-weighting losses to absorb it
+- Learning rates scaled by `sqrt(batch_size * world_size)` (square-root scaling for AdamW)
 - Checkpoints saved atomically (write .tmp then rename) to prevent corruption
 
 ### Data Loading (dataloader.py)
-- DataLoaders use `num_workers=4, prefetch_factor=2, persistent_workers=True` to overlap data loading with GPU compute
+- DataLoaders default to `num_workers=2, prefetch_factor=1, persistent_workers=True`; `num_workers` and `persistent_workers` are configurable via `get_dataloaders()` parameters
 - Main bottleneck is per-channel normalization in `_custom_normalize()` — runs in worker processes
 
 ### Normalization (dataloader.py)
