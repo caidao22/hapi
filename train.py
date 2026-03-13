@@ -42,7 +42,7 @@ def _format_var_table(var_names, per_var_losses, prior_wt=None, unc_wt=None, log
 
     Args:
         var_names:      list of variable names (all output variables).
-        per_var_losses: per-variable loss values (all output variables).
+        per_var_losses: per-variable loss values, or a list of them (one per rollout step).
         prior_wt:       prior weights from config (prognostic variables only), or None.
         unc_wt:         learned precision 1/σ², i.e. exp(-log_vars)
                         (prognostic variables only), or None.
@@ -50,28 +50,48 @@ def _format_var_table(var_names, per_var_losses, prior_wt=None, unc_wt=None, log
         per_var_rmse_phy: per-variable RMSE in physical (unnormalized) scale, or None.
         indent:         number of leading spaces for centering.
     """
-    losses = per_var_losses.cpu().numpy() if hasattr(per_var_losses, 'cpu') else per_var_losses
-    p_vals = None
-    if prior_wt is not None:
-        p_vals = prior_wt.detach().cpu().numpy() if hasattr(prior_wt, 'cpu') else prior_wt
-    u_vals = None
-    if unc_wt is not None:
-        u_vals = unc_wt.detach().cpu().numpy() if hasattr(unc_wt, 'cpu') else unc_wt
-    lv_vals = None
-    if log_var is not None:
-        lv_vals = log_var.detach().cpu().numpy() if hasattr(log_var, 'cpu') else log_var
-    rmse_phy_vals = None
+    def _to_numpy(x):
+        return x.cpu().numpy() if hasattr(x, 'cpu') else x
+
+    # Normalize per_var_losses to a list of arrays (one per rollout step)
+    if isinstance(per_var_losses, list):
+        loss_steps = [_to_numpy(l) for l in per_var_losses]
+    else:
+        loss_steps = [_to_numpy(per_var_losses)]
+    n_steps = len(loss_steps)
+
+    p_vals = _to_numpy(prior_wt.detach()) if prior_wt is not None else None
+    u_vals = _to_numpy(unc_wt.detach()) if unc_wt is not None else None
+    lv_vals = _to_numpy(log_var.detach()) if log_var is not None else None
+    # Normalize per_var_rmse_phy to a list of arrays (one per rollout step)
     if per_var_rmse_phy is not None:
-        rmse_phy_vals = per_var_rmse_phy.cpu().numpy() if hasattr(per_var_rmse_phy, 'cpu') else per_var_rmse_phy
+        if isinstance(per_var_rmse_phy, list):
+            rmse_steps = [_to_numpy(r) for r in per_var_rmse_phy]
+        else:
+            rmse_steps = [_to_numpy(per_var_rmse_phy)]
+    else:
+        rmse_steps = None
     name_w = max(len(n) for n in var_names)
     pad = ' ' * indent
 
     # Build header
-    header = f"{pad}{'Variable':<{name_w}}  {'Per-Var Loss':>12}"
-    sep_parts = [pad + '─' * name_w, '─' * 12]
-    if rmse_phy_vals is not None:
-        header += f"  {'RMSE_phy':>12}"
-        sep_parts.append('─' * 12)
+    if n_steps == 1:
+        header = f"{pad}{'Variable':<{name_w}}  {'Per-Var Loss':>12}"
+        sep_parts = [pad + '─' * name_w, '─' * 12]
+    else:
+        header = f"{pad}{'Variable':<{name_w}}"
+        sep_parts = [pad + '─' * name_w]
+        for s in range(n_steps):
+            header += f"  {f'Step {s+1}':>12}"
+            sep_parts.append('─' * 12)
+    if rmse_steps is not None:
+        if len(rmse_steps) == 1:
+            header += f"  {'RMSE_phy':>12}"
+            sep_parts.append('─' * 12)
+        else:
+            for s in range(len(rmse_steps)):
+                header += f"  {f'RMSE S{s+1}':>12}"
+                sep_parts.append('─' * 12)
     if p_vals is not None:
         header += f"  {'Prior Wt':>12}"
         sep_parts.append('─' * 12)
@@ -84,10 +104,13 @@ def _format_var_table(var_names, per_var_losses, prior_wt=None, unc_wt=None, log
     sep = '  '.join(sep_parts)
 
     lines = [header, sep]
-    for i, (name, loss) in enumerate(zip(var_names, losses)):
-        row = f"{pad}{name:<{name_w}}  {loss:>12.2e}"
-        if rmse_phy_vals is not None:
-            row += f"  {rmse_phy_vals[i]:>12.2e}"
+    for i, name in enumerate(var_names):
+        row = f"{pad}{name:<{name_w}}"
+        for losses in loss_steps:
+            row += f"  {losses[i]:>12.2e}"
+        if rmse_steps is not None:
+            for rmse in rmse_steps:
+                row += f"  {rmse[i]:>12.2e}"
         if p_vals is not None:
             row += f"  {p_vals[i]:>12.2e}" if i < len(p_vals) else f"  {'':>12}"
         if lv_vals is not None:
@@ -714,15 +737,13 @@ class trainer:
                     target = target * self.masks[:self.num_prognostic + self.num_forcing]
                 amp_ctx = torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=self.use_amp)
                 amp_ctx.__enter__()
-                loss = 0
                 per_var_accum = 0
-                per_var_rmse_phy_accum = 0
+                per_step_mse_phy = []  # per-step MSE for each rollout step
                 for j in range(steps):  # multistep rollout
                     output = self.model(input)
                     if self.masks is not None:
                         output = output * self.masks[:self.num_prognostic]
                     loss_scalar, per_var = self.criterion(output, target[:, j : j + 1, :self.num_prognostic])
-                    loss = loss + loss_scalar
                     per_var_accum = per_var_accum + per_var
                     # Denoise before computing metrics and feeding back
                     if self._denoise_mask is not None:
@@ -738,9 +759,9 @@ class trainer:
                         pmask = self.masks[:self.num_prognostic]  # (C, H, W)
                         n_valid = pmask.sum(dim=(1, 2)).float()  # (C,)
                         sq_err = torch.square(output_phy - target_phy) * pmask
-                        per_var_rmse_phy_accum = per_var_rmse_phy_accum + sq_err.sum(dim=(0, 1, 3, 4)) / (output_phy.shape[0] * n_valid)
+                        per_step_mse_phy.append(sq_err.sum(dim=(0, 1, 3, 4)) / (output_phy.shape[0] * n_valid))
                     else:
-                        per_var_rmse_phy_accum = per_var_rmse_phy_accum + torch.square(output_phy - target_phy).mean(dim=(0, 1, 3, 4))
+                        per_step_mse_phy.append(torch.square(output_phy - target_phy).mean(dim=(0, 1, 3, 4)))
                     input = torch.cat(
                         (input[:, 1:], input[:, 0:1]), dim=1
                     )  # shift the input
@@ -757,16 +778,16 @@ class trainer:
                             + self.ploss_model(input, input_target)
                             * self.config["perceptual_loss"]
                         )
-                loss = loss / steps
+                # val_loss matches training: last-step loss only
+                loss = loss_scalar
                 per_var_accum = per_var_accum / steps
-                per_var_rmse_phy_accum = per_var_rmse_phy_accum / steps
                 if self.ploss_model is not None:
                     loss = loss + ploss
                 amp_ctx.__exit__(None, None, None)
                 val_loss.append(loss.item())
                 val_n.append(input.shape[0])
                 val_per_var.append(per_var_accum.cpu().numpy())
-                val_per_var_rmse_phy.append(per_var_rmse_phy_accum.cpu().numpy())
+                val_per_var_rmse_phy.append([m.cpu().numpy() for m in per_step_mse_phy])
                 val_end = timeit.default_timer()
                 val_time += val_end - val_start
                 if ismain() and (i == 0 or (i + 1) % self.print_rate == 0):
@@ -780,15 +801,26 @@ class trainer:
         n = np.array(val_n)
         avg_loss = np.average(val_loss, weights=n)
         avg_per_var = np.average(val_per_var, axis=0, weights=n)
-        avg_per_var_rmse_phy = np.sqrt(np.average(val_per_var_rmse_phy, axis=0, weights=n))
-        discharge_rmse = float(avg_per_var_rmse_phy[0])
+        # val_per_var_rmse_phy: list of (steps, num_prognostic) arrays
+        avg_mse_phy = np.average(val_per_var_rmse_phy, axis=0, weights=n)  # (steps, num_prognostic)
+        # Per-step RMSE: sqrt of per-step average MSE
+        per_step_rmse_phy = np.sqrt(avg_mse_phy)  # (steps, num_prognostic)
+        # Average RMSE across steps (sqrt of mean MSE across steps)
+        avg_rmse_phy = np.sqrt(avg_mse_phy.mean(axis=0))  # (num_prognostic,)
+        discharge_rmse = float(avg_rmse_phy[0])
+        discharge_rmse_step1 = float(per_step_rmse_phy[0, 0])
         logs = {"val_loss": avg_loss, "val_discharge_rmse": discharge_rmse}
+        if steps > 1:
+            logs["val_discharge_rmse_step1"] = discharge_rmse_step1
         if ismain():
             print(
                 "── Valid Epoch %5d  │  time: %7.1fs  │  avg loss: %.2e  │  discharge RMSE: %.2e"
                 % (epoch + 1, val_time, avg_loss, discharge_rmse)
             )
-            print(_format_var_table(self.out_variables, avg_per_var, per_var_rmse_phy=avg_per_var_rmse_phy))
+            if steps > 1:
+                print("   step-1 discharge RMSE: %.2e" % discharge_rmse_step1)
+            rmse_for_table = list(per_step_rmse_phy) if steps > 1 else per_step_rmse_phy[0]
+            print(_format_var_table(self.out_variables[:self.num_prognostic], avg_per_var, per_var_rmse_phy=rmse_for_table))
         return val_time, logs
 
     def mem_prof(self):
