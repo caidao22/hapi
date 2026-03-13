@@ -206,13 +206,20 @@ class trainer:
         # set up mask on every process
         if ismain():
             tr_start = timeit.default_timer()
-        masks = np.empty([len(load_variables), fvshape[-2], fvshape[-1]], dtype=bool)
-        for k in range(num_dynamic):
-            masks[k] = np.all(data_array[k][:] == 0, axis=0)
-        for k, sf in enumerate(static_fields):
-            masks[num_dynamic + k] = (sf == 0)
-        masks = np.invert(masks)
+        masks_path = f"{config['inputdir']}/masks.npy"
+        if os.path.exists(masks_path):
+            masks = np.load(masks_path)
+        else:
+            masks = np.empty([len(load_variables), fvshape[-2], fvshape[-1]], dtype=bool)
+            for k in range(num_dynamic):
+                masks[k] = np.all(data_array[k][:] == 0, axis=0)
+            for k, sf in enumerate(static_fields):
+                masks[num_dynamic + k] = (sf == 0)
+            masks = np.invert(masks)
+            if ismain():
+                np.save(masks_path, masks)
         self.masks = torch.from_numpy(masks).to(device=self.device)
+        self._masks_prognostic = self.masks[:self.num_prognostic]
         if ismain():
             elapsed = timeit.default_timer() - tr_start
             print(f"Computing physical masks takes {elapsed:.3f}s.")
@@ -625,8 +632,8 @@ class trainer:
                 ev_start = torch.cuda.Event(enable_timing=True)
                 ev_start.record()
             input, target = input.to(self.device), target.to(self.device)
-            if self.masks is not None:
-                target = target * self.masks[:self.num_prognostic + self.num_forcing]
+            if self._masks_prognostic is not None:
+                target[:, :, :self.num_prognostic] = target[:, :, :self.num_prognostic] * self._masks_prognostic
             self.optimizer.zero_grad()
             amp_ctx = torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=self.use_amp)
             amp_ctx.__enter__()
@@ -640,8 +647,8 @@ class trainer:
             for j in range(steps):  # multistep rollout
                 is_last_step = (j == steps - 1)
                 output = self.model(input)  # input [B T C H W]
-                if self.masks is not None:
-                    output = output * self.masks[:self.num_prognostic]
+                if self._masks_prognostic is not None:
+                    output = output * self._masks_prognostic
                 if is_last_step:
                     # Loss on the final rollout step only.  No denoising here:
                     # the loss sees raw output for full gradient signal, and
@@ -746,16 +753,16 @@ class trainer:
             for i, (input, target, _) in enumerate(self.val_dataloader):
                 val_start = timeit.default_timer()
                 input, target = input.to(self.device), target.to(self.device)
-                if self.masks is not None:
-                    target = target * self.masks[:self.num_prognostic + self.num_forcing]
+                if self._masks_prognostic is not None:
+                    target[:, :, :self.num_prognostic] = target[:, :, :self.num_prognostic] * self._masks_prognostic
                 amp_ctx = torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=self.use_amp)
                 amp_ctx.__enter__()
                 per_var_accum = 0
                 per_step_mse_phy = []  # per-step MSE for each rollout step
                 for j in range(steps):  # multistep rollout
                     output = self.model(input)
-                    if self.masks is not None:
-                        output = output * self.masks[:self.num_prognostic]
+                    if self._masks_prognostic is not None:
+                        output = output * self._masks_prognostic
                     loss_scalar, per_var = self.criterion(output, target[:, j : j + 1, :self.num_prognostic])
                     per_var_accum = per_var_accum + per_var
                     # Denoise before computing metrics and feeding back
@@ -767,9 +774,9 @@ class trainer:
                     # Physical-scale MSE (denormalized) — prognostic variables only
                     output_phy = denorm(output[:, 0], prognostic_channels).unsqueeze(1)
                     target_phy = denorm(target[:, j, :self.num_prognostic], prognostic_channels).unsqueeze(1)
-                    if self.masks is not None:
+                    if self._masks_prognostic is not None:
                         # Average only over unmasked (valid CONUS) pixels
-                        pmask = self.masks[:self.num_prognostic]  # (C, H, W)
+                        pmask = self._masks_prognostic  # (C, H, W)
                         n_valid = pmask.sum(dim=(1, 2)).float()  # (C,)
                         sq_err = torch.square(output_phy - target_phy) * pmask
                         per_step_mse_phy.append(sq_err.sum(dim=(0, 1, 3, 4)) / (output_phy.shape[0] * n_valid))
