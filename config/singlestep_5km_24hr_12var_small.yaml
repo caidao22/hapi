@@ -16,7 +16,7 @@
   no_validation: false
   loss: wmae # wmae, wmse, or any PyTorch nn loss (e.g., MSELoss, L1Loss, HuberLoss, SmoothL1Loss)
   uncertainty_loss: true
-  init_log_vars: [-1.24, -2.23, -2.09, -3.21, -7.70, -6.37, -2.52, -3.24, -0.83, -2.34]
+  init_log_vars: [-4.66, -3.51, -3.74, -5.28, -7.70, -6.37, -2.52, -3.24, -0.83, -2.34]
   #### Optional ####
   mmapdir: /scratch
   # prior_weights: [1.0, 0.14, 50, 0.06, 0.17, 0.14, 250, 0.04, 0.04, 0.04]
@@ -32,7 +32,7 @@
     embed_dim: 192
     window_size: 8
     depths: '1 2 4'
-    epochs: 18000
+    epochs: 2000
     warmup_epochs: 2
     weight_decay: 1e-8 # unused
     base_lr: 5e-04
