@@ -917,6 +917,138 @@ class PatchEmbed(nn.Module):
         return flops
 
 
+class DelayedMergePatchEmbed(nn.Module):
+    """Delayed-merge role-aware patch embedding.
+
+    Role-specific branches are encoded separately at patch resolution, then
+    mixed through a small cross-role block before projection to the backbone
+    width. This preserves more structure than immediate monolithic fusion while
+    still returning a fixed-width latent grid to the backbone.
+    """
+
+    def __init__(
+        self,
+        img_size=224,
+        patch_size=4,
+        num_prognostic=1,
+        num_forcing=0,
+        num_static=0,
+        embed_dim=96,
+        history_size=2,
+        norm_layer=None,
+    ):
+        super().__init__()
+        img_size = to_2tuple(img_size)
+        patch_size = to_2tuple(patch_size)
+        patches_resolution = [
+            img_size[0] // patch_size[0],
+            img_size[1] // patch_size[1],
+        ]
+        self.img_size = img_size
+        self.patch_size = patch_size
+        self.patches_resolution = patches_resolution
+        self.num_patches = patches_resolution[0] * patches_resolution[1]
+        self.num_prognostic = num_prognostic
+        self.num_forcing = num_forcing
+        self.num_static = num_static
+        self.embed_dim = embed_dim
+        self.history_size = history_size
+
+        self.prog_proj = (
+            nn.Conv3d(
+                num_prognostic,
+                embed_dim,
+                kernel_size=(history_size,) + patch_size,
+                stride=(history_size,) + patch_size,
+            )
+            if num_prognostic > 0
+            else None
+        )
+        self.force_proj = (
+            nn.Conv2d(num_forcing, embed_dim, kernel_size=patch_size, stride=patch_size)
+            if num_forcing > 0
+            else None
+        )
+        self.static_proj = (
+            nn.Conv2d(num_static, embed_dim, kernel_size=patch_size, stride=patch_size)
+            if num_static > 0
+            else None
+        )
+        self.cross_role_mixer = nn.Sequential(
+            nn.Linear(embed_dim * 3, embed_dim * 3, bias=False),
+            nn.GELU(),
+            nn.Linear(embed_dim * 3, embed_dim * 3, bias=False),
+        )
+        self.fuse = nn.Linear(embed_dim * 3, embed_dim, bias=False)
+        if norm_layer is not None:
+            self.norm = norm_layer(embed_dim)
+        else:
+            self.norm = None
+
+    def _empty_group(self, batch_size, height, width, ref):
+        return ref.new_zeros(batch_size, height, width, self.embed_dim)
+
+    def forward(self, x):
+        B, T, C, H, W = x.shape
+        assert (
+            H == self.img_size[0] and W == self.img_size[1]
+        ), f"Input image size ({H}*{W}) doesn't match model ({self.img_size[0]}*{self.img_size[1]})."
+        x = rearrange(x, "B T C H W -> B C T H W")
+
+        prog_input = x[:, : self.num_prognostic]
+        if self.num_prognostic == 0:
+            prog_feat = self._empty_group(B, self.patches_resolution[0], self.patches_resolution[1], x)
+        else:
+            prog_feat = self.prog_proj(prog_input)
+            if prog_feat.shape[2] != 1:
+                raise ValueError(
+                    f"DelayedMergePatchEmbed expects the prognostic temporal projection to collapse to T=1, got T={prog_feat.shape[2]}."
+                )
+            prog_feat = rearrange(prog_feat, "B C T H W -> B H W (C T)")
+
+        forcing_start = self.num_prognostic
+        forcing_end = forcing_start + self.num_forcing
+        forcing_input = x[:, forcing_start:forcing_end]
+        if self.force_proj is None:
+            force_feat = self._empty_group(B, self.patches_resolution[0], self.patches_resolution[1], x)
+        else:
+            force_feat = forcing_input[:, :, -1]
+            force_feat = self.force_proj(force_feat)
+            force_feat = rearrange(force_feat, "B C H W -> B H W C")
+
+        static_input = x[:, forcing_end : forcing_end + self.num_static]
+        if self.static_proj is None:
+            static_feat = self._empty_group(B, self.patches_resolution[0], self.patches_resolution[1], x)
+        else:
+            static_feat = static_input[:, :, -1]
+            static_feat = self.static_proj(static_feat)
+            static_feat = rearrange(static_feat, "B C H W -> B H W C")
+
+        x = torch.cat([prog_feat, force_feat, static_feat], dim=-1)
+        x = self.cross_role_mixer(x) + x
+        x = self.fuse(x)
+        if self.norm is not None:
+            x = self.norm(x)
+        return x
+
+    def flops(self):
+        Ho, Wo = self.patches_resolution
+        patch_area = self.patch_size[0] * self.patch_size[1]
+        flops = 0
+        if self.num_prognostic > 0:
+            flops += Ho * Wo * self.embed_dim * self.num_prognostic * patch_area * self.history_size
+        if self.num_forcing > 0:
+            flops += Ho * Wo * self.embed_dim * self.num_forcing * patch_area
+        if self.num_static > 0:
+            flops += Ho * Wo * self.embed_dim * self.num_static * patch_area
+        flops += Ho * Wo * (self.embed_dim * 3) * (self.embed_dim * 3)
+        flops += Ho * Wo * (self.embed_dim * 3) * (self.embed_dim * 3)
+        flops += Ho * Wo * (self.embed_dim * 3) * self.embed_dim
+        if self.norm is not None:
+            flops += Ho * Wo * self.embed_dim
+        return flops
+
+
 class PatchUnembed(nn.Module):
     r"""Image to Patch Unembedding
 
@@ -1043,6 +1175,10 @@ class SwinTransformerV2(nn.Module):
         gated_attn=False,
         use_skip_connections=True,
         use_fused_attn=False,
+        num_prognostic=None,
+        num_forcing=0,
+        num_static=0,
+        delayed_merge_patch_embed=False,
         block_cls=None,
         **block_kwargs,
     ):
@@ -1060,14 +1196,26 @@ class SwinTransformerV2(nn.Module):
         self.use_skip_connections = use_skip_connections
 
         # split image into non-overlapping patches
-        self.patch_embed = PatchEmbed(
-            img_size=img_size,
-            patch_size=patch_size,
-            in_chans=in_chans,
-            embed_dim=embed_dim,
-            history_size=history_size,
-            norm_layer=norm_layer if self.patch_norm else None,
-        )
+        if delayed_merge_patch_embed:
+            self.patch_embed = DelayedMergePatchEmbed(
+                img_size=img_size,
+                patch_size=patch_size,
+                num_prognostic=num_prognostic if num_prognostic is not None else in_chans,
+                num_forcing=num_forcing,
+                num_static=num_static,
+                embed_dim=embed_dim,
+                history_size=history_size,
+                norm_layer=norm_layer if self.patch_norm else None,
+            )
+        else:
+            self.patch_embed = PatchEmbed(
+                img_size=img_size,
+                patch_size=patch_size,
+                in_chans=in_chans,
+                embed_dim=embed_dim,
+                history_size=history_size,
+                norm_layer=norm_layer if self.patch_norm else None,
+            )
         # num_patches = self.patch_embed.num_patches
         patches_resolution = self.patch_embed.patches_resolution
         self.patches_resolution = patches_resolution
@@ -1240,6 +1388,3 @@ class SwinTransformerV2(nn.Module):
         )
         flops += self.num_features * self.out_chans
         return flops
-
-
-

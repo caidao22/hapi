@@ -15,6 +15,7 @@ import wandb
 
 from lr_scheduler import build_scheduler
 from dataloader import get_dataloaders
+from config_utils import normalize_variable_config, validate_variable_config
 
 import torch.distributed as dist
 from distributed import (
@@ -75,6 +76,10 @@ def _parse_num_heads(config, num_stages):
     return num_heads
 
 
+def _is_delayed_merge_enabled(config):
+    return bool(config["parameters"].get("delayed_merge_patch_embed", False))
+
+
 def _cache_variables_match(path, variables, key="variables"):
     if not os.path.exists(path):
         return False
@@ -99,6 +104,150 @@ def _variable_group(index, num_prognostic, num_forcing):
     if index < num_prognostic + num_forcing:
         return "forcing"
     return "static"
+
+
+def _group_variables(variables, num_prognostic, num_forcing):
+    return {
+        "prognostic": list(variables[:num_prognostic]),
+        "forcing": list(variables[num_prognostic : num_prognostic + num_forcing]),
+        "static": list(variables[num_prognostic + num_forcing :]),
+    }
+
+
+def _extract_delayed_merge_variable_kernels(old_state, old_groups):
+    kernels = {}
+    group_keys = {
+        "prognostic": "patch_embed.prog_proj.weight",
+        "forcing": "patch_embed.force_proj.weight",
+        "static": "patch_embed.static_proj.weight",
+    }
+    for group, key in group_keys.items():
+        if key not in old_state:
+            continue
+        weight = old_state[key]
+        for idx, name in enumerate(old_groups[group]):
+            kernels[name] = {"group": group, "weight": weight[:, idx].clone()}
+    return kernels
+
+
+def _adapt_kernel_for_group(weight, source_group, target_group, history_size):
+    if source_group == target_group:
+        return weight
+
+    if target_group == "prognostic":
+        if source_group in ("forcing", "static"):
+            return weight.unsqueeze(1).repeat(1, history_size, 1, 1) / history_size
+        raise ValueError(f"Unsupported delayed-merge remap from {source_group} to {target_group}.")
+
+    if target_group in ("forcing", "static"):
+        if source_group == "prognostic":
+            return weight.mean(dim=1)
+        if source_group in ("forcing", "static"):
+            return weight
+    raise ValueError(f"Unsupported delayed-merge remap from {source_group} to {target_group}.")
+
+
+def _initialize_group_kernel_from_group_average(old_state, old_groups, target_group, history_size):
+    group_keys = {
+        "prognostic": "patch_embed.prog_proj.weight",
+        "forcing": "patch_embed.force_proj.weight",
+        "static": "patch_embed.static_proj.weight",
+    }
+    key = group_keys[target_group]
+    if key in old_state and old_groups[target_group]:
+        return old_state[key][:, : len(old_groups[target_group])].mean(dim=1)
+
+    all_candidates = []
+    for source_group, source_key in group_keys.items():
+        if source_key not in old_state:
+            continue
+        source_weight = old_state[source_key]
+        count = len(old_groups[source_group])
+        if count == 0:
+            continue
+        for idx in range(count):
+            all_candidates.append(
+                _adapt_kernel_for_group(source_weight[:, idx], source_group, target_group, history_size)
+            )
+    if not all_candidates:
+        raise ValueError(f"Cannot initialize delayed-merge {target_group} branch: checkpoint has no source kernels.")
+    return torch.stack(all_candidates, dim=0).mean(dim=0)
+
+
+def remap_delayed_merge_checkpoint(
+    old_state,
+    old_variables,
+    new_variables,
+    old_num_prognostic,
+    new_num_prognostic,
+    old_num_forcing,
+    new_num_forcing,
+    history_size,
+):
+    new_state = dict(old_state)
+    report = {"copied": [], "initialized": [], "dropped": []}
+
+    old_groups = _group_variables(old_variables, old_num_prognostic, old_num_forcing)
+    new_groups = _group_variables(new_variables, new_num_prognostic, new_num_forcing)
+    old_var_kernels = _extract_delayed_merge_variable_kernels(old_state, old_groups)
+    conv_keys = {
+        "prognostic": "patch_embed.prog_proj.weight",
+        "forcing": "patch_embed.force_proj.weight",
+        "static": "patch_embed.static_proj.weight",
+    }
+
+    for group, key in conv_keys.items():
+        old_names = old_groups[group]
+        new_names = new_groups[group]
+        old_has = key in old_state
+        if not old_has:
+            if new_names:
+                raise ValueError(
+                    f"Checkpoint is missing delayed-merge parameter {key}; cannot remap {group} inputs."
+                )
+            continue
+        if not new_names:
+            new_state.pop(key, None)
+            continue
+        template = old_state[key]
+        new_weight = template.new_empty((template.shape[0], len(new_names), *template.shape[2:]))
+        old_name_set = set(old_names)
+        new_name_set = set(new_names)
+        for new_idx, name in enumerate(new_names):
+            if name in old_var_kernels:
+                source = old_var_kernels[name]
+                new_weight[:, new_idx] = _adapt_kernel_for_group(
+                    source["weight"], source["group"], group, history_size
+                )
+                if source["group"] == group:
+                    report["copied"].append(name)
+                else:
+                    report["initialized"].append((name, f"{source['group']}->{group}"))
+            else:
+                new_weight[:, new_idx] = _initialize_group_kernel_from_group_average(
+                    old_state, old_groups, group, history_size
+                )
+                report["initialized"].append((name, group))
+        new_state[key] = new_weight
+        for old_group, old_group_names in old_groups.items():
+            for name in old_group_names:
+                if name not in new_name_set and old_group == group:
+                    report["dropped"].append(name)
+
+    unembed_key = "unembed.proj.weight"
+    old_unembed = old_state[unembed_key]
+    new_unembed = old_unembed.new_empty(new_num_prognostic, old_unembed.shape[1], old_unembed.shape[2], old_unembed.shape[3])
+    old_prog_vars = old_groups["prognostic"]
+    old_prog_to_idx = {name: idx for idx, name in enumerate(old_prog_vars)}
+    for new_idx, var in enumerate(new_groups["prognostic"]):
+        if var in old_prog_to_idx:
+            new_unembed[new_idx] = old_unembed[old_prog_to_idx[var]]
+        elif old_prog_vars:
+            new_unembed[new_idx] = old_unembed[: len(old_prog_vars)].mean(dim=0)
+        else:
+            new_unembed[new_idx] = old_unembed.mean(dim=0)
+    new_state[unembed_key] = new_unembed
+    return new_state, report
 
 
 def remap_checkpoint(
@@ -488,6 +637,7 @@ class trainer:
             use_fused_attn = self.config["parameters"]["use_fused_attn"]
         else:
             use_fused_attn = False
+        delayed_merge_patch_embed = _is_delayed_merge_enabled(self.config)
         num_stages = len(self.config["parameters"]["depths"].split())
         num_heads = _parse_num_heads(self.config, num_stages)
         if embed_dim % num_heads[0] != 0:
@@ -510,6 +660,10 @@ class trainer:
                 gated_attn=gated_attn,
                 use_skip_connections=use_skip_connections,
                 use_fused_attn=use_fused_attn,
+                num_prognostic=self.num_prognostic,
+                num_forcing=self.num_forcing,
+                num_static=self.num_static,
+                delayed_merge_patch_embed=delayed_merge_patch_embed,
             ).to(self.device, dtype=torch.get_default_dtype())
         elif self.config["parameters"]["model"] == "swinrope":
             from models.swin_transformer_rope import RoPESwinTransformer
@@ -530,6 +684,10 @@ class trainer:
                 gated_attn=gated_attn,
                 use_skip_connections=use_skip_connections,
                 use_fused_attn=use_fused_attn,
+                num_prognostic=self.num_prognostic,
+                num_forcing=self.num_forcing,
+                num_static=self.num_static,
+                delayed_merge_patch_embed=delayed_merge_patch_embed,
                 rope_theta=10.0,
                 rope_mixed=True,
             ).to(self.device, dtype=torch.get_default_dtype())
@@ -746,16 +904,28 @@ class trainer:
         if modelonly:
             old_schema = _required_schema_metadata(state)
             new_schema = _schema_metadata(self.config)
-            if old_schema["in_variables"] != new_schema["in_variables"]:
-                state["model_state"], report = remap_checkpoint(
-                    state["model_state"],
-                    old_schema["in_variables"],
-                    new_schema["in_variables"],
-                    old_schema["num_prognostic"],
-                    new_schema["num_prognostic"],
-                    old_schema["num_forcing"],
-                    new_schema["num_forcing"],
-                )
+            if old_schema != new_schema:
+                if _is_delayed_merge_enabled(self.config):
+                    state["model_state"], report = remap_delayed_merge_checkpoint(
+                        state["model_state"],
+                        old_schema["in_variables"],
+                        new_schema["in_variables"],
+                        old_schema["num_prognostic"],
+                        new_schema["num_prognostic"],
+                        old_schema["num_forcing"],
+                        new_schema["num_forcing"],
+                        self.history_size,
+                    )
+                else:
+                    state["model_state"], report = remap_checkpoint(
+                        state["model_state"],
+                        old_schema["in_variables"],
+                        new_schema["in_variables"],
+                        old_schema["num_prognostic"],
+                        new_schema["num_prognostic"],
+                        old_schema["num_forcing"],
+                        new_schema["num_forcing"],
+                    )
                 schema_changed = True
                 if ismain():
                     _print_migration_report(report)
@@ -1050,6 +1220,8 @@ if __name__ == "__main__":
     with open(os.path.abspath(args.yaml_config)) as stream:
         yaml = YAML()
         config = yaml.load(stream)
+    config = normalize_variable_config(config)
+    config = validate_variable_config(config)
     if not args.mem_prof:
         tr = trainer(config, args)
         tr.train()

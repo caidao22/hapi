@@ -8,6 +8,7 @@ from ruamel.yaml import YAML
 import os
 from distributed import DistributedSetup, ismain, islocalmain, barrier, all_reduce_scalar, all_gather_varlen
 import xarray as xr
+from config_utils import normalize_variable_config, validate_variable_config
 
 # from dataloader import get_dataloaders
 # from swin_transformer_v2 import SwinTransformerV2
@@ -249,5 +250,7 @@ if __name__ == "__main__":
     with open(os.path.abspath(args.yaml_config)) as stream:
         yaml = YAML()
         config = yaml.load(stream)
+    config = normalize_variable_config(config)
+    config = validate_variable_config(config)
     infer = inference(config, args)
     infer.predict()

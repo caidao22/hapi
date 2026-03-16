@@ -45,6 +45,7 @@ else:
     from ruamel.yaml import YAML
     import torch
     from train import trainer
+    from config_utils import normalize_variable_config, validate_variable_config
 
     if args.sweep_id is None:
         # Create a new sweep and immediately run an agent
@@ -60,6 +61,8 @@ else:
     with open(os.path.abspath(args.yaml_config)) as stream:
         yaml = YAML()
         config = yaml.load(stream)
+    config = normalize_variable_config(config)
+    config = validate_variable_config(config)
     config["inputdir"] = "/lcrc/project/generative_hydrology/hongzh/5km_small"
     config["outdir"] = "./sweep_workspace"
     config["date_range"] = "202302-202304"

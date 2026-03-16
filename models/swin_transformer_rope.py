@@ -323,7 +323,9 @@ class RoPESwinTransformer(SwinTransformerV2):
             head dimension encodes a single axis. Default: True.
         **kwargs: All other arguments are forwarded to
             :class:`SwinTransformerV2`. ``ape`` defaults to False since
-            RoPE handles position encoding.
+            RoPE handles position encoding. Patch embedding selection,
+            including ``delayed_merge_patch_embed=True``, is inherited from
+            :class:`SwinTransformerV2`.
     """
 
     def __init__(self, *, rope_theta=10.0, rope_mixed=True, **kwargs):
