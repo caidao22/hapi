@@ -12,9 +12,35 @@
 #   qsub -v VARIANT=small_multistepfinetune scripts/run_lcrc.sh
 #   qsub -l select=1:ngpus=8:vnode=gpu5 -v VARIANT=large scripts/run_lcrc.sh
 #
+# If you override the PBS job name with `qsub -N ...`, keep it <= 16 chars.
+# Use the derived JOB_TAG below instead of the raw VARIANT for long names.
+#
 # Convention:
 #   config  = config/singlestep_5km_24hr_12var_${VARIANT}.yaml
 #   log dir = job_logs_${VARIANT}/
+
+make_job_tag() {
+    case "$1" in
+        small) echo "sf-sm" ;;
+        medium) echo "sf-md" ;;
+        large) echo "sf-lg" ;;
+        tiny) echo "sf-tn" ;;
+        sweep) echo "sf-swp" ;;
+        small_forcing) echo "sf-sm-frc" ;;
+        small_delayedmerge) echo "sf-sm-dm" ;;
+        small_multistepfinetune) echo "sf-sm-ft" ;;
+        small_delayedmerge_multistepfinetune) echo "sf-sm-dmft" ;;
+        *)
+            local sanitized
+            local hash
+            sanitized=$(echo "$1" | tr -cs '[:alnum:]' '-' | tr '[:upper:]' '[:lower:]')
+            hash=$(printf "%s" "$1" | cksum | awk '{print $1}' | tail -c 5)
+            sanitized=${sanitized:0:10}
+            sanitized=${sanitized%-}
+            echo "${sanitized}-${hash}"
+            ;;
+    esac
+}
 
 if [[ -z "${VARIANT}" ]]; then
     echo "Usage: qsub -v VARIANT=<variant> scripts/run_lcrc.sh"
@@ -26,6 +52,7 @@ cd ${PBS_O_WORKDIR:-.}
 
 CONFIG="config/singlestep_5km_24hr_12var_${VARIANT}.yaml"
 LOG_DIR="job_logs_${VARIANT}"
+JOB_TAG=$(make_job_tag "$VARIANT")
 
 if [[ ! -f "$CONFIG" ]]; then
     echo "Error: config file not found: $CONFIG"
@@ -36,6 +63,7 @@ mkdir -p "$LOG_DIR"
 exec > "${LOG_DIR}/${PBS_JOBID:-local}.log" 2>&1
 
 echo "VARIANT=$VARIANT"
+echo "JOB_TAG=$JOB_TAG"
 echo "CONFIG=$CONFIG"
 echo "LOG_DIR=$LOG_DIR"
 
