@@ -1,48 +1,90 @@
-  group: sweep_workspace
-  steps: 1
-  step_interval_tag: 24hr
-  batch_size: 8
-  in_variables: ['river_discharge_in_the_last_24_hours', 'runoff_water_equivalent', 'snow_depth_water_equivalent', 'soil_wetness_index', 'runoff', 'total_precipitation', 'total_evaporation', 'volumetric_soil_water_layer_1', 'surface_solar_radiation_downwards', '2m_temperature', 'dem', 'uparea']
-  num_prognostic: 4  # output = first N variables from in_variables
-  num_forcing: 6
-  num_static: 2
-  # prior_weights: [1.0, 0.14, 50, 0.06, 0.17, 0.14, 250, 0.04, 0.04, 0.04]
-  inputdir: /lcrc/project/generative_hydrology/hongzh/5km_small
-  date_range: '202302-202304'
-  outdir: sweep_workspace
-  hot_start: true
-  fine_tune: false
-  wandblogger: false
-  no_validation: false
-  loss: wmae # wmae, wmse, or any PyTorch nn loss (e.g., MSELoss, L1Loss, HuberLoss, SmoothL1Loss)
-  uncertainty_loss: true
-  init_log_vars: [-1.24, -2.23, -2.09, -3.21, -7.70, -6.37, -2.52, -3.24, -0.83, -2.34]
-  #### Optional ####
-  mmapdir: /scratch
-  # custom_norm: ['log1p', 'std', 'minmax', 'std'] #, 'std', 'std', 'minmax', 'std', 'std', 'std', 'std', 'std']
-  prior_weights: [5.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
-  custom_norm: ['log1p', 'log1p', 'log1p', 'minmax', 'log1p', 'log1p', 'std', 'minmax', 'std', 'std', 'std', 'log1p']
-  history_size: 2
-  amp: true
-  #### Model parameters ####
-  parameters:
-    model: swinrope # swinv2 or swinrope. swinv2 uses ape. swinrope uses rope 
-    patch_size: 2
-    embed_dim: 96
-    window_size: 8
-    depths: '2 2 4'
-    epochs: 18000
-    warmup_epochs: 2
-    weight_decay: 1e-8 # unused
-    base_lr: 5e-04
-    warmup_lr: 1e-08
-    min_lr: 1e-07
-    lr_scheduler_name: cosine
-    lr_scheduler_epochs_per_cycle: 20
-    lr_scheduler_decay_epochs: 20 # only for step lr
-    lr_scheduler_decay_rate: 0.1 # only for step lr
-    lr_scheduler_multisteps: []
-    lr_scheduler_warmup_prefix: true
-    use_checkpoint: true
-    gated_attn: true
-    use_fused_attention: true
+group: sweep_workspace
+steps: 1
+step_interval_tag: 24hr
+batch_size: 8
+# Role order is normalized as prognostic -> forcing -> static.
+# Sweep config mirrors the 4-target / 6-forcing / 2-static schema used by the small/medium/large runs.
+variables:
+  - name: river_discharge_in_the_last_24_hours
+    role: prognostic
+    norm: log1p
+    target: true
+    init_log_var: -1.24
+    prior_weight: 5.0
+  - name: runoff_water_equivalent
+    role: prognostic
+    norm: log1p
+    target: true
+    init_log_var: -2.23
+    prior_weight: 1.0
+  - name: snow_depth_water_equivalent
+    role: prognostic
+    norm: log1p
+    target: true
+    init_log_var: -2.09
+    prior_weight: 1.0
+  - name: soil_wetness_index
+    role: prognostic
+    norm: minmax
+    target: true
+    init_log_var: -3.21
+    prior_weight: 1.0
+  - name: runoff
+    role: forcing
+    norm: log1p
+  - name: total_precipitation
+    role: forcing
+    norm: log1p
+  - name: total_evaporation
+    role: forcing
+    norm: std
+  - name: volumetric_soil_water_layer_1
+    role: forcing
+    norm: minmax
+  - name: surface_solar_radiation_downwards
+    role: forcing
+    norm: std
+  - name: 2m_temperature
+    role: forcing
+    norm: std
+  - name: dem
+    role: static
+    norm: std
+  - name: uparea
+    role: static
+    norm: log1p
+inputdir: /lcrc/project/generative_hydrology/hongzh/5km_small
+date_range: '202302-202304'
+outdir: sweep_workspace
+hot_start: true
+fine_tune: false
+wandblogger: false
+no_validation: false
+loss: wmae # wmae, wmse, or any PyTorch nn loss (e.g., MSELoss, L1Loss, HuberLoss, SmoothL1Loss)
+uncertainty_loss: true
+#### Optional ####
+mmapdir: /scratch
+history_size: 2
+amp: true
+#### Model parameters ####
+parameters:
+  model: swinrope # swinv2 or swinrope. swinv2 uses ape. swinrope uses rope
+  patch_size: 2
+  embed_dim: 96
+  window_size: 8
+  depths: '2 2 4'
+  epochs: 18000
+  warmup_epochs: 2
+  weight_decay: 1e-8 # unused
+  base_lr: 5e-04
+  warmup_lr: 1e-08
+  min_lr: 1e-07
+  lr_scheduler_name: cosine
+  lr_scheduler_epochs_per_cycle: 20
+  lr_scheduler_decay_epochs: 20 # only for step lr
+  lr_scheduler_decay_rate: 0.1 # only for step lr
+  lr_scheduler_multisteps: []
+  lr_scheduler_warmup_prefix: true
+  use_checkpoint: true
+  gated_attn: true
+  use_fused_attention: true

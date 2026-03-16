@@ -1,43 +1,97 @@
-  #group: multivar_5km_24hr_dt1_lcrc_dec05
-  group: multivar_5km_24hr_dt1_lcrc_gated_dec30
-  steps: 1
-  step_interval_tag: 24hr
-  batch_size: 6
-  in_variables: ['river_discharge_in_the_last_24_hours', 'runoff_water_equivalent', 'snow_depth_water_equivalent', 'soil_wetness_index', 'runoff', 'total_precipitation', 'total_evaporation', 'volumetric_soil_water_layer_1', 'surface_solar_radiation_downwards', '2m_temperature', 'dem', 'uparea']
-  num_prognostic: 10  # output = first N variables from in_variables
-  inputdir: /lcrc/project/generative_hydrology/hongzh/5km
-  date_range: '2005-2024'
-  #outdir: ./multivar_5km_24hr_dt1_lcrc_dec05
-  outdir: ./multivar_5km_24hr_dt1_lcrc_gated_dec30
-  hot_start: true
-  fine_tune: false
-  wandblogger: false
-  no_validation: false
-  loss: wmae # wmae, wmse, or any PyTorch nn loss (e.g., MSELoss, L1Loss, HuberLoss, SmoothL1Loss)
-  #### Optional ####
-  mmapdir: /scratch
-  num_static: 2
-  prior_weights: [1.0, 0.14, 50, 0.06, 0.17, 0.14, 250, 0.04, 0.04, 0.04]
-  custom_norm: ['log1p', 'std', 'minmax', 'std', 'std', 'std', 'minmax', 'std', 'std', 'std', 'std', 'std']
-  history_size: 2
-  #### Model parameters ####
-  parameters:
-    model: swinv2 # swinv2 or swinrope. swinv2 uses ape. swinrope uses rope 
-    patch_size: 2
-    embed_dim: 132
-    window_size: 8
-    depths: '2 2 6'
-    epochs: 18000
-    warmup_epochs: 2
-    weight_decay: 1e-8 # unused
-    base_lr: 5e-04
-    warmup_lr: 1e-08
-    min_lr: 1e-07
-    lr_scheduler_name: cosine
-    lr_scheduler_epochs_per_cycle: 20
-    lr_scheduler_decay_epochs: 20 # only for step lr
-    lr_scheduler_decay_rate: 0.1 # only for step lr
-    lr_scheduler_multisteps: []
-    lr_scheduler_warmup_prefix: true
-    use_checkpoint: true
-    gated_attn: true
+#group: multivar_5km_24hr_dt1_lcrc_dec05
+group: multivar_5km_24hr_dt1_lcrc_gated_dec30
+steps: 1
+step_interval_tag: 24hr
+batch_size: 6
+# Role order is normalized as prognostic -> forcing -> static.
+# In this older baseline family, the first 10 variables are all prognostic targets and only the last 2 are static.
+variables:
+  - name: river_discharge_in_the_last_24_hours
+    role: prognostic
+    norm: log1p
+    target: true
+    prior_weight: 1.0
+  - name: runoff_water_equivalent
+    role: prognostic
+    norm: std
+    target: true
+    prior_weight: 0.14
+  - name: snow_depth_water_equivalent
+    role: prognostic
+    norm: minmax
+    target: true
+    prior_weight: 50
+  - name: soil_wetness_index
+    role: prognostic
+    norm: std
+    target: true
+    prior_weight: 0.06
+  - name: runoff
+    role: prognostic
+    norm: std
+    target: true
+    prior_weight: 0.17
+  - name: total_precipitation
+    role: prognostic
+    norm: std
+    target: true
+    prior_weight: 0.14
+  - name: total_evaporation
+    role: prognostic
+    norm: minmax
+    target: true
+    prior_weight: 250
+  - name: volumetric_soil_water_layer_1
+    role: prognostic
+    norm: std
+    target: true
+    prior_weight: 0.04
+  - name: surface_solar_radiation_downwards
+    role: prognostic
+    norm: std
+    target: true
+    prior_weight: 0.04
+  - name: 2m_temperature
+    role: prognostic
+    norm: std
+    target: true
+    prior_weight: 0.04
+  - name: dem
+    role: static
+    norm: std
+  - name: uparea
+    role: static
+    norm: std
+inputdir: /lcrc/project/generative_hydrology/hongzh/5km
+date_range: '2005-2024'
+#outdir: ./multivar_5km_24hr_dt1_lcrc_dec05
+outdir: ./multivar_5km_24hr_dt1_lcrc_gated_dec30
+hot_start: true
+fine_tune: false
+wandblogger: false
+no_validation: false
+loss: wmae # wmae, wmse, or any PyTorch nn loss (e.g., MSELoss, L1Loss, HuberLoss, SmoothL1Loss)
+#### Optional ####
+mmapdir: /scratch
+history_size: 2
+#### Model parameters ####
+parameters:
+  model: swinv2 # swinv2 or swinrope. swinv2 uses ape. swinrope uses rope
+  patch_size: 2
+  embed_dim: 132
+  window_size: 8
+  depths: '2 2 6'
+  epochs: 18000
+  warmup_epochs: 2
+  weight_decay: 1e-8 # unused
+  base_lr: 5e-04
+  warmup_lr: 1e-08
+  min_lr: 1e-07
+  lr_scheduler_name: cosine
+  lr_scheduler_epochs_per_cycle: 20
+  lr_scheduler_decay_epochs: 20 # only for step lr
+  lr_scheduler_decay_rate: 0.1 # only for step lr
+  lr_scheduler_multisteps: []
+  lr_scheduler_warmup_prefix: true
+  use_checkpoint: true
+  gated_attn: true
