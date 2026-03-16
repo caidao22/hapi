@@ -13,6 +13,16 @@ from distributed import ismain, all_reduce_list
 import os.path
 
 
+def _stats_cache_matches(stats_path, variables):
+    if stats_path is None or not os.path.exists(stats_path):
+        return False
+    with np.load(stats_path, allow_pickle=True) as stats:
+        if "variables" not in stats.files:
+            return False
+        cached_variables = list(stats["variables"])
+    return cached_variables == list(variables)
+
+
 def get_dataloaders(
     batch_size,
     data_array,  # (C, T, ...) or list of (T, ...) for dynamic variables
@@ -31,6 +41,7 @@ def get_dataloaders(
     stats_path=None,
     num_workers=2,
     persistent_workers=True,
+    variables=None,
 ):
     if custom_norm is None:
         custom_norm = []
@@ -70,6 +81,7 @@ def get_dataloaders(
                 dates[: int(dates.shape[0] * split[0])] if dates is not None else None
             ),
         )
+    train_ds.variables = list(variables or [])
     if distributed:
         train_sampler = DistributedSampler(train_ds)  # shuffles by default
     else:
@@ -114,6 +126,7 @@ def get_dataloaders(
                     else None
                 ),
             )
+            val_ds.variables = list(variables or [])
         else:
             val_ds = ERA5Dataset(
                 data_array[
@@ -139,6 +152,7 @@ def get_dataloaders(
                     else None
                 ),
             )
+            val_ds.variables = list(variables or [])
         if distributed:
             val_sampler = DistributedSampler(
                 val_ds, shuffle=False
@@ -169,7 +183,7 @@ def get_dataloaders(
     num_total = num_dynamic + num_static
 
     # Load or compute raw statistics (dataset property, independent of custom_norm)
-    if stats_path is not None and os.path.exists(stats_path):
+    if stats_path is not None and _stats_cache_matches(stats_path, train_ds.variables):
         with np.load(stats_path) as stats:
             means = torch.from_numpy(stats["means"])
             stds = torch.from_numpy(stats["stds"])
@@ -187,6 +201,7 @@ def get_dataloaders(
         if ismain() and stats_path is not None:
             np.savez(
                 stats_path,
+                variables=np.array(train_ds.variables, dtype=object),
                 means=means,
                 stds=stds,
                 mins=mins,

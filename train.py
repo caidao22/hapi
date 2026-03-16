@@ -37,6 +37,152 @@ torch.backends.cudnn.allow_tf32 = True
 print_summary = True
 
 
+def _schema_metadata(config):
+    return {
+        "in_variables": list(config["in_variables"]),
+        "num_prognostic": int(config["num_prognostic"]),
+        "num_forcing": int(config.get("num_forcing", 0)),
+        "num_static": int(config.get("num_static", 0)),
+    }
+
+
+def _required_schema_metadata(state):
+    missing = [
+        field for field in ("in_variables", "num_prognostic", "num_static") if field not in state
+    ]
+    if missing:
+        raise ValueError(
+            "Checkpoint lacks schema metadata (%s). Re-save with current code or add metadata manually."
+            % ", ".join(missing)
+        )
+    return {
+        "in_variables": list(state["in_variables"]),
+        "num_prognostic": int(state["num_prognostic"]),
+        "num_forcing": int(state.get("num_forcing", 0)),
+        "num_static": int(state["num_static"]),
+    }
+
+
+def _parse_num_heads(config, num_stages):
+    if "num_heads" in config["parameters"]:
+        num_heads = tuple(map(int, config["parameters"]["num_heads"].split()))
+    else:
+        num_heads = tuple(len(config["in_variables"]) * 2**i for i in range(num_stages))
+    if len(num_heads) != num_stages:
+        raise ValueError(
+            f"num_heads length ({len(num_heads)}) must match number of stages ({num_stages})."
+        )
+    return num_heads
+
+
+def _cache_variables_match(path, variables, key="variables"):
+    if not os.path.exists(path):
+        return False
+    with np.load(path, allow_pickle=True) as cache:
+        if key not in cache.files:
+            return False
+        cached_variables = list(cache[key])
+    return cached_variables == list(variables)
+
+
+def _group_ranges(num_prognostic, num_forcing, total_variables):
+    return {
+        "prognostic": range(0, num_prognostic),
+        "forcing": range(num_prognostic, num_prognostic + num_forcing),
+        "static": range(num_prognostic + num_forcing, total_variables),
+    }
+
+
+def _variable_group(index, num_prognostic, num_forcing):
+    if index < num_prognostic:
+        return "prognostic"
+    if index < num_prognostic + num_forcing:
+        return "forcing"
+    return "static"
+
+
+def remap_checkpoint(
+    old_state,
+    old_variables,
+    new_variables,
+    old_num_prognostic,
+    new_num_prognostic,
+    old_num_forcing,
+    new_num_forcing,
+):
+    new_state = dict(old_state)
+    report = {"copied": [], "initialized": [], "dropped": []}
+    old_var_to_idx = {name: idx for idx, name in enumerate(old_variables)}
+    old_total = len(old_variables)
+    old_group_ranges = _group_ranges(old_num_prognostic, old_num_forcing, old_total)
+
+    patch_key = "patch_embed.proj.weight"
+    old_patch = old_state[patch_key]
+    new_patch = old_patch.new_empty(
+        old_patch.shape[0], len(new_variables), old_patch.shape[2], old_patch.shape[3], old_patch.shape[4]
+    )
+    for new_idx, var in enumerate(new_variables):
+        if var in old_var_to_idx:
+            old_idx = old_var_to_idx[var]
+            new_patch[:, new_idx] = old_patch[:, old_idx]
+            report["copied"].append(var)
+            continue
+        group = _variable_group(new_idx, new_num_prognostic, new_num_forcing)
+        source_indices = list(old_group_ranges[group])
+        if source_indices:
+            new_patch[:, new_idx] = old_patch[:, source_indices].mean(dim=1)
+        else:
+            new_patch[:, new_idx] = old_patch.mean(dim=1)
+        report["initialized"].append((var, group))
+    new_state[patch_key] = new_patch
+
+    unembed_key = "unembed.proj.weight"
+    old_unembed = old_state[unembed_key]
+    new_unembed = old_unembed.new_empty(new_num_prognostic, old_unembed.shape[1], old_unembed.shape[2], old_unembed.shape[3])
+    old_prog_vars = old_variables[:old_num_prognostic]
+    old_prog_to_idx = {name: idx for idx, name in enumerate(old_prog_vars)}
+    for new_idx, var in enumerate(new_variables[:new_num_prognostic]):
+        if var in old_prog_to_idx:
+            new_unembed[new_idx] = old_unembed[old_prog_to_idx[var]]
+        else:
+            if old_num_prognostic > 0:
+                new_unembed[new_idx] = old_unembed[:old_num_prognostic].mean(dim=0)
+            else:
+                new_unembed[new_idx] = old_unembed.mean(dim=0)
+    new_state[unembed_key] = new_unembed
+
+    report["dropped"] = [var for var in old_variables if var not in new_variables]
+    return new_state, report
+
+
+def remap_loss_params(loss_params, old_variables, new_variables, old_num_prognostic, new_num_prognostic):
+    if loss_params is None:
+        return None
+    old_prog_vars = old_variables[:old_num_prognostic]
+    old_prog_to_idx = {name: idx for idx, name in enumerate(old_prog_vars)}
+    new_loss_params = loss_params.new_empty(new_num_prognostic)
+    for new_idx, var in enumerate(new_variables[:new_num_prognostic]):
+        if var in old_prog_to_idx:
+            new_loss_params[new_idx] = loss_params[old_prog_to_idx[var]]
+        else:
+            new_loss_params[new_idx] = loss_params.mean()
+    return new_loss_params
+
+
+def _print_migration_report(report):
+    copied = ", ".join(report["copied"]) if report["copied"] else "(none)"
+    initialized = (
+        ", ".join(f"{var} ({group})" for var, group in report["initialized"])
+        if report["initialized"]
+        else "(none)"
+    )
+    dropped = ", ".join(report["dropped"]) if report["dropped"] else "(none)"
+    print("Channel migration:")
+    print(f"  Copied: {copied}")
+    print(f"  Initialized: {initialized}")
+    print(f"  Dropped: {dropped}")
+
+
 def _format_var_table(var_names, per_var_losses, prior_wt=None, unc_wt=None, log_var=None, per_var_rmse_phy=None, indent=8):
     """Return a formatted vertical table of per-variable losses and weights.
 
@@ -206,9 +352,15 @@ class trainer:
         # set up mask on every process
         if ismain():
             tr_start = timeit.default_timer()
-        masks_path = f"{config['inputdir']}/masks.npy"
+        masks_path = f"{config['inputdir']}/masks.npz"
+        if os.path.exists(masks_path) and not _cache_variables_match(masks_path, load_variables):
+            os.remove(masks_path)
+        legacy_masks_path = f"{config['inputdir']}/masks.npy"
+        if os.path.exists(legacy_masks_path) and not os.path.exists(masks_path):
+            os.remove(legacy_masks_path)
         if os.path.exists(masks_path):
-            masks = np.load(masks_path)
+            with np.load(masks_path, allow_pickle=True) as masks_data:
+                masks = masks_data["masks"]
         else:
             masks = np.empty([len(load_variables), fvshape[-2], fvshape[-1]], dtype=bool)
             for k in range(num_dynamic):
@@ -217,7 +369,7 @@ class trainer:
                 masks[num_dynamic + k] = (sf == 0)
             masks = np.invert(masks)
             if ismain():
-                np.save(masks_path, masks)
+                np.savez(masks_path, variables=np.array(load_variables, dtype=object), masks=masks)
         self.masks = torch.from_numpy(masks).to(device=self.device)
         self._masks_prognostic = self.masks[:self.num_prognostic]
         if ismain():
@@ -257,6 +409,7 @@ class trainer:
         ) = get_dataloaders(
             config["batch_size"],
             data_array,
+            variables=load_variables,
             num_prognostic=self.num_prognostic,
             num_forcing=self.num_forcing,
             static_fields=static_fields if self.num_static > 0 else None,
@@ -336,6 +489,9 @@ class trainer:
         else:
             use_fused_attn = False
         num_stages = len(self.config["parameters"]["depths"].split())
+        num_heads = _parse_num_heads(self.config, num_stages)
+        if embed_dim % num_heads[0] != 0:
+            raise ValueError(f"embed_dim ({embed_dim}) must be divisible by num_heads[0] ({num_heads[0]}).")
         if self.config["parameters"]["model"] == "swinv2":
             model = SwinTransformerV2(
                 img_size=self.grid_size,
@@ -349,9 +505,7 @@ class trainer:
                 drop_path_rate=0.1,
                 ape=True,  # Combine absolute PE with relative PE
                 depths=tuple(map(int, self.config["parameters"]["depths"].split())),
-                num_heads=tuple(
-                    len(self.config["in_variables"]) * 2**i for i in range(num_stages)
-                ),
+                num_heads=num_heads,
                 use_checkpoint=use_checkpoint,
                 gated_attn=gated_attn,
                 use_skip_connections=use_skip_connections,
@@ -371,9 +525,7 @@ class trainer:
                 patch_norm=False,
                 drop_path_rate=0.1,
                 depths=tuple(map(int, self.config["parameters"]["depths"].split())),
-                num_heads=tuple(
-                    len(self.config["in_variables"]) * 2**i for i in range(num_stages)
-                ),
+                num_heads=num_heads,
                 use_checkpoint=use_checkpoint,
                 gated_attn=gated_attn,
                 use_skip_connections=use_skip_connections,
@@ -532,6 +684,7 @@ class trainer:
                     "optimizer_state": self.optimizer.state_dict(),
                     "loss_params": self.loss_params.detach().cpu() if self.loss_params is not None else None,
                 }
+                state.update(_schema_metadata(self.config))
                 if self.config.get("save_checkpoint", True):
                     self.save_checkpoint(
                         state, is_best, filepath=self.config["checkpoint_path"]
@@ -589,6 +742,23 @@ class trainer:
         nn.modules.utils.consume_prefix_in_state_dict_if_present(
             state["model_state"], "module."
         )
+        schema_changed = False
+        if modelonly:
+            old_schema = _required_schema_metadata(state)
+            new_schema = _schema_metadata(self.config)
+            if old_schema["in_variables"] != new_schema["in_variables"]:
+                state["model_state"], report = remap_checkpoint(
+                    state["model_state"],
+                    old_schema["in_variables"],
+                    new_schema["in_variables"],
+                    old_schema["num_prognostic"],
+                    new_schema["num_prognostic"],
+                    old_schema["num_forcing"],
+                    new_schema["num_forcing"],
+                )
+                schema_changed = True
+                if ismain():
+                    _print_migration_report(report)
         if self.conn.world_size == 1:
             self.model.load_state_dict(state["model_state"])
         else:
@@ -612,6 +782,15 @@ class trainer:
             # Handle old checkpoint format where loss_params was a list
             if isinstance(saved_lp, list):
                 saved_lp = saved_lp[0] if saved_lp else None
+            if schema_changed and saved_lp is not None:
+                old_schema = _required_schema_metadata(state)
+                saved_lp = remap_loss_params(
+                    saved_lp,
+                    old_schema["in_variables"],
+                    self.config["in_variables"],
+                    old_schema["num_prognostic"],
+                    self.num_prognostic,
+                )
             if saved_lp is not None and saved_lp.shape == self.loss_params.shape:
                 self.loss_params.data.copy_(saved_lp.to(self.loss_params.device))
             else:
