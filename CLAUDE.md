@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Summary
 
-Swin-Flood: a Swin Transformer V2 model for continental-scale flood forecasting over CONUS at 5 km / 24-hour resolution. Predicts 10 prognostic hydrological/meteorological variables autoregressively, with 2 static inputs (DEM, upstream area).
+Swin-Flood: a Swin Transformer V2 model for gridded hydrological forecasting. The current codebase supports metadata-first variable configs, prognostic / forcing / static role splits, delayed-merge patch embedding, and checkpoint remapping under variable schema evolution.
 
 ## Common Commands
 
@@ -65,7 +65,23 @@ Input numpy files (per-variable, T x H x W)
 - `depths` config string (e.g., `'2 2 4'`) determines number of stages and blocks per stage
 
 ### Variable Layout
-Input has `in_variables` channels. First `num_prognostic` are predicted (output); last `num_static` are static inputs (DEM, upstream area) that pass through unchanged during rollout.
+Prefer the metadata-first `variables:` schema in configs. During normalization, variables are reordered as `prognostic -> forcing -> static`, and the code derives `in_variables`, `num_prognostic`, `num_forcing`, `num_static`, `out_variables`, and `custom_norm`.
+
+- `prognostic`: predicted by the model and fed back autoregressively
+- `forcing`: dynamic inputs only; ground truth is injected each rollout step
+- `static`: static context inputs only
+
+Only prognostic targets should define `init_log_var` and `prior_weight`.
+
+Two common schema families exist in this repo:
+- older baseline style: `10 prognostic + 2 static`
+- FM-style role-aware configs: `4 prognostic + 6 forcing + 2 static`
+
+### Patch Embedding Modes
+- Baseline: monolithic `PatchEmbed`
+- Challenger: `DelayedMergePatchEmbed` enabled by `parameters.delayed_merge_patch_embed: true`
+
+Delayed-merge keeps prognostic / forcing / static branches separate until after role-specific patch projection, then fuses them before the backbone. It works for both `swinv2` and `swinrope`.
 
 ### Training Loop (train.py)
 - Multi-step autoregressive rollout uses the pushforward trick: intermediate steps run with `torch.no_grad()`, only the final step is differentiated. Memory stays constant regardless of rollout length
@@ -90,6 +106,8 @@ Per-variable transform specified by `custom_norm` list in config:
 - `na`: no transform
 
 Statistics cached to `{inputdir}/normalization_stats.npz`.
+
+Mask and normalization-stat caches are keyed by variable names only. If variables are added, removed, or reordered, caches are recomputed. This is intentionally coarse-grained but correct for the current per-variable cache semantics.
 
 **Current normalization choices and data characteristics** (5km CONUS, 2005-2024):
 
@@ -122,9 +140,35 @@ Statistics cached to `{inputdir}/normalization_stats.npz`.
 
 ## Config Structure (YAML)
 
-Key fields: `in_variables`, `num_prognostic`, `num_static`, `custom_norm`, `prior_weights`, `loss`, `uncertainty_loss`, `steps` (rollout length), `history_size`, `mmapdir` (local scratch for mmap copies), `hot_start`/`fine_tune`, `amp`.
+Preferred schema:
+
+```yaml
+variables:
+  - name: river_discharge_in_the_last_24_hours
+    role: prognostic
+    norm: log1p
+    target: true
+    init_log_var: -4.66
+    prior_weight: 5.0
+  - name: runoff
+    role: forcing
+    norm: log1p
+  - name: dem
+    role: static
+    norm: std
+```
+
+Derived fields: `in_variables`, `num_prognostic`, `num_forcing`, `num_static`, `custom_norm`, `out_variables`, `init_log_vars`, `prior_weights`.
+
+Operational fields: `loss`, `uncertainty_loss`, `steps` (rollout length), `history_size`, `mmapdir` (local scratch for mmap copies), `hot_start` / `fine_tune`, `amp`.
 
 Model params nested under `parameters`: `model`, `patch_size`, `embed_dim`, `window_size`, `depths`, `gated_attn`, `use_fused_attn`, `use_checkpoint` (gradient checkpointing), LR schedule fields.
+
+### Checkpoint Remapping
+- Baseline patch embed: supports variable add / remove / reorder by name.
+- Delayed-merge patch embed: supports add / remove / reorder / role reclassification across prognostic / forcing / static.
+- Output head and learned loss params are remapped by prognostic variable name.
+- If a variable becomes prognostic but was not prognostic in the old checkpoint, its output head is initialized from the old prognostic average.
 
 ## Hyperparameter Sweep (train_sweep.py)
 
