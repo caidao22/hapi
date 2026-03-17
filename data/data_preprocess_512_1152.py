@@ -16,6 +16,33 @@ parser.add_argument("--date_range", type=str, default="2005-2024",
                     help="Date range: YYYY-YYYY (e.g. 2023-2024) or YYYYMM-YYYYMM (e.g. 202301-202305)")
 parser.add_argument("--output_dir", type=str, default="5km",
                     help="Subdirectory name under /lcrc/project/generative_hydrology/hongzh/")
+parser.add_argument(
+    "--era5_variables",
+    nargs="*",
+    default=None,
+    help="ERA5 variable names to preprocess. Use 'all' to export every variable found in the first requested year.",
+)
+parser.add_argument(
+    "--streamflow_variables",
+    nargs="+",
+    default=None,
+    help="LIS/GloFAS variable names to preprocess. Use 'all' to export every variable found in the first requested year.",
+)
+parser.add_argument(
+    "--skip_dem",
+    action="store_true",
+    help="Skip DEM preprocessing.",
+)
+parser.add_argument(
+    "--skip_uparea",
+    action="store_true",
+    help="Skip UPAREA preprocessing.",
+)
+parser.add_argument(
+    "--skip_meta",
+    action="store_true",
+    help="Skip date/lat/lon metadata export.",
+)
 args = parser.parse_args()
 
 # Parse date range — supports YYYY-YYYY or YYYYMM-YYYYMM
@@ -33,6 +60,21 @@ end_year = date_end.year
 years_list = list(range(start_year, end_year + 1))
 date_range_label = args.date_range
 
+DEFAULT_ERA5_VARIABLES = [
+    "runoff",
+    "total_precipitation",
+    "total_evaporation",
+    "volumetric_soil_water_layer_1",
+    "surface_solar_radiation_downwards",
+    "2m_temperature",
+]
+DEFAULT_STREAMFLOW_VARIABLES = [
+    "river_discharge_in_the_last_24_hours",
+    "runoff_water_equivalent",
+    "snow_depth_water_equivalent",
+    "soil_wetness_index",
+]
+
 folder_path = f"/lcrc/project/generative_hydrology/hongzh/{args.output_dir}/"
 if not os.path.exists(folder_path):
     os.makedirs(folder_path)
@@ -45,9 +87,10 @@ n = 24  # step size in the data
 # Subgrid we select from the GloFAS grid
 #       Range               Index in GloFAS data    Points
 # lon  [-124.925, -67.375]  0:1152                    1152
-# lat  [52.975,    27.425]  0:512                   512
+# lat  [49.975,    24.425]  0:512                   512
 lon_start, lon_end = -124.925, -67.375
-lat_start, lat_end = 52.975, 27.425
+# Shift the CONUS window 3 degrees south while preserving the 512-point grid.
+lat_start, lat_end = 49.975, 24.425
 eps = 1e-5  # small value to include the boundary points
 
 
@@ -209,6 +252,24 @@ def sanity_check(varname):
     )
     print(f"{varname} {data_np.shape} max={np.max(data_np)}")
 
+
+def resolve_variables(cli_variables, default_variables, base_dir):
+    if cli_variables is None:
+        return default_variables
+    if len(cli_variables) == 1 and cli_variables[0].lower() == "all":
+        first_year = years_list[0]
+        available_files = sorted(
+            entry[:-5]
+            for entry in os.listdir(base_dir)
+            if entry.endswith(f"_{first_year}.grib")
+        )
+        if not available_files:
+            raise ValueError(
+                f"No variable files found in {base_dir} for year {first_year}"
+            )
+        return available_files
+    return cli_variables
+
 ###########################
 #  process stream flow data
 ###########################
@@ -243,27 +304,27 @@ def process_streamflow_variable(varname):
 
 
 if __name__ == "__main__":
-    process_dem()
-    import sys;sys.exit()
-    process_uparea()
-    process_meta("runoff")
+    era5_variables = resolve_variables(
+        args.era5_variables,
+        DEFAULT_ERA5_VARIABLES,
+        "/lcrc/project/generative_hydrology/flood_model/data/COPERNICUS_DATA",
+    )
+    streamflow_variables = resolve_variables(
+        args.streamflow_variables,
+        DEFAULT_STREAMFLOW_VARIABLES,
+        "/lcrc/project/generative_hydrology/flood_model/data/LIS",
+    )
+    if not args.skip_dem:
+        process_dem()
+    if not args.skip_uparea:
+        process_uparea()
+    if not args.skip_meta and era5_variables:
+        process_meta(era5_variables[0])
 
     set_start_method("spawn", force=True)
-    era5_variables = [
-        "runoff",
-        "total_precipitation",
-        "total_evaporation",
-        "volumetric_soil_water_layer_1",
-        "surface_solar_radiation_downwards",
-        "2m_temperature",
-    ]
-    with Pool(processes=len(era5_variables)) as pool:
-        results = pool.map(process_era5_variable, era5_variables)
-    glofas_variables = [
-        "river_discharge_in_the_last_24_hours",
-        "runoff_water_equivalent",
-        "snow_depth_water_equivalent",
-        "soil_wetness_index",
-    ]
-    with Pool(processes=len(glofas_variables)) as pool:
-        pool.map(process_streamflow_variable, glofas_variables)
+    if era5_variables:
+        with Pool(processes=max(1, len(era5_variables)//2)) as pool:
+            pool.map(process_era5_variable, era5_variables)
+    if streamflow_variables:
+        with Pool(processes=len(streamflow_variables)) as pool:
+            pool.map(process_streamflow_variable, streamflow_variables)
