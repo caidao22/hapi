@@ -917,13 +917,14 @@ class PatchEmbed(nn.Module):
         return flops
 
 
-class DelayedMergePatchEmbed(nn.Module):
-    """Delayed-merge role-aware patch embedding.
+class RoleAwarePatchEmbed(nn.Module):
+    """Role-aware patch embedding.
 
-    Role-specific branches are encoded separately at patch resolution, then
-    mixed through a small cross-role block before projection to the backbone
-    width. This preserves more structure than immediate monolithic fusion while
-    still returning a fixed-width latent grid to the backbone.
+    Role-specific branches (prognostic / forcing / static) are encoded
+    separately at patch resolution, then mixed through a small cross-role
+    block before projection to the backbone width. This preserves more
+    structure than immediate monolithic fusion while still returning a
+    fixed-width latent grid to the backbone.
     """
 
     def __init__(
@@ -1002,7 +1003,7 @@ class DelayedMergePatchEmbed(nn.Module):
             prog_feat = self.prog_proj(prog_input)
             if prog_feat.shape[2] != 1:
                 raise ValueError(
-                    f"DelayedMergePatchEmbed expects the prognostic temporal projection to collapse to T=1, got T={prog_feat.shape[2]}."
+                    f"RoleAwarePatchEmbed expects the prognostic temporal projection to collapse to T=1, got T={prog_feat.shape[2]}."
                 )
             prog_feat = rearrange(prog_feat, "B C T H W -> B H W (C T)")
 
@@ -1178,7 +1179,7 @@ class SwinTransformerV2(nn.Module):
         num_prognostic=None,
         num_forcing=0,
         num_static=0,
-        delayed_merge_patch_embed=False,
+        role_aware_patch_embed=False,
         block_cls=None,
         **block_kwargs,
     ):
@@ -1196,8 +1197,8 @@ class SwinTransformerV2(nn.Module):
         self.use_skip_connections = use_skip_connections
 
         # split image into non-overlapping patches
-        if delayed_merge_patch_embed:
-            self.patch_embed = DelayedMergePatchEmbed(
+        if role_aware_patch_embed:
+            self.patch_embed = RoleAwarePatchEmbed(
                 img_size=img_size,
                 patch_size=patch_size,
                 num_prognostic=num_prognostic if num_prognostic is not None else in_chans,

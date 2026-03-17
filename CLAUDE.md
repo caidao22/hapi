@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Summary
 
-Swin-Flood: a Swin Transformer V2 model for gridded hydrological forecasting. The current codebase supports metadata-first variable configs, prognostic / forcing / static role splits, delayed-merge patch embedding, and checkpoint remapping under variable schema evolution.
+Swin-Flood: a Swin Transformer V2 model for gridded hydrological forecasting. The current codebase supports metadata-first variable configs, prognostic / forcing / static role splits, role-aware patch embedding, and checkpoint remapping under variable schema evolution.
 
 ## Common Commands
 
@@ -79,9 +79,9 @@ Two common schema families exist in this repo:
 
 ### Patch Embedding Modes
 - Baseline: monolithic `PatchEmbed`
-- Challenger: `DelayedMergePatchEmbed` enabled by `parameters.delayed_merge_patch_embed: true`
+- Challenger: `RoleAwarePatchEmbed` enabled by `parameters.role_aware_patch_embed: true`
 
-Delayed-merge keeps prognostic / forcing / static branches separate until after role-specific patch projection, then fuses them before the backbone. It works for both `swinv2` and `swinrope`.
+Role-aware patch embedding keeps prognostic / forcing / static branches separate until after role-specific patch projection, then fuses them before the backbone. It works for both `swinv2` and `swinrope`.
 
 ### Training Loop (train.py)
 - Multi-step autoregressive rollout uses the pushforward trick: intermediate steps run with `torch.no_grad()`, only the final step is differentiated. Memory stays constant regardless of rollout length
@@ -166,7 +166,7 @@ Model params nested under `parameters`: `model`, `patch_size`, `embed_dim`, `win
 
 ### Checkpoint Remapping
 - Baseline patch embed: supports variable add / remove / reorder by name.
-- Delayed-merge patch embed: supports add / remove / reorder / role reclassification across prognostic / forcing / static.
+- Role-aware patch embed: supports add / remove / reorder / role reclassification across prognostic / forcing / static.
 - Output head and learned loss params are remapped by prognostic variable name.
 - If a variable becomes prognostic but was not prognostic in the old checkpoint, its output head is initialized from the old prognostic average.
 

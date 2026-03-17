@@ -1,6 +1,6 @@
 # Swin-Flood
 
-A Swin Transformer V2 model for gridded hydrological forecasting. The current codebase supports metadata-first variable schemas, role-aware inputs (prognostic / forcing / static), delayed-merge patch embedding, and checkpoint remapping under variable-set evolution.
+A Swin Transformer V2 model for gridded hydrological forecasting. The current codebase supports metadata-first variable schemas, role-aware inputs (prognostic / forcing / static), role-aware patch embedding, and checkpoint remapping under variable-set evolution.
 
 ## Overview
 
@@ -10,11 +10,11 @@ Key features:
 - **Metadata-first variable schema**: configs define variables with explicit roles, normalization, and optional per-target loss metadata
 - **Multi-variable**: jointly predicts hydrological and meteorological fields with configurable prognostic / forcing / static splits
 - **Gated attention**: optional gated self-attention mechanism
-- **Role-aware delayed merge**: optional delayed-merge patch embedding keeps prognostic / forcing / static branches separate before fusion
+- **Role-aware patch embedding**: optional role-aware patch embedding keeps prognostic / forcing / static branches separate before fusion
 - **Flexible loss functions**: weighted MAE/MSE with prior weights, optional learnable uncertainty weighting, or any PyTorch built-in loss
 - **Distributed training**: multi-GPU and multi-node training via PyTorch DDP and `torchrun`
 - **Multi-step fine-tuning**: train single-step, then fine-tune for multi-step rollout
-- **Checkpoint remapping**: baseline and delayed-merge paths can remap checkpoints when variables are added, removed, reordered, or reclassified
+- **Checkpoint remapping**: baseline and role-aware paths can remap checkpoints when variables are added, removed, reordered, or reclassified
 
 ## Project Structure
 
@@ -96,7 +96,7 @@ uncertainty_loss: true
 # Model
 parameters:
   model: swinrope
-  delayed_merge_patch_embed: true
+  role_aware_patch_embed: true
   patch_size: 2
   embed_dim: 192
   window_size: 8
@@ -143,9 +143,9 @@ When `uncertainty_loss` is enabled, the model learns per-variable log-variance p
 | `uncertainty_loss: true` | Learnable per-variable uncertainty weighting |
 | `loss_step_decay` | Exponential decay factor across autoregressive steps |
 
-### Delayed-Merge Patch Embed
+### Role-Aware Patch Embed
 
-Set `parameters.delayed_merge_patch_embed: true` to enable the delayed-merge challenger. This frontend keeps prognostic, forcing, and static channels in separate branches until after role-specific patch projection, then fuses them before the Swin backbone.
+Set `parameters.role_aware_patch_embed: true` to enable the role-aware challenger. This frontend keeps prognostic, forcing, and static channels in separate branches until after role-specific patch projection, then fuses them before the Swin backbone.
 
 This works for both:
 - `parameters.model: swinv2`
@@ -211,7 +211,7 @@ When `modelonly=True` restore is used for fine-tuning, checkpoints can be remapp
 
 Supported remapping today:
 - baseline patch embed (`patch_embed.proj`): add / remove / reorder variables
-- delayed-merge patch embed: add / remove / reorder / reclassify variables across prognostic / forcing / static
+- role-aware patch embed: add / remove / reorder / reclassify variables across prognostic / forcing / static
 
 Output-side remapping is name-based for prognostic targets. If a variable becomes prognostic but was not prognostic in the old checkpoint, its output head is initialized from the old prognostic average.
 
@@ -221,7 +221,7 @@ The repository now contains two main 12-variable schema families:
 - legacy-baseline style: 10 prognostic + 2 static
 - role-aware FM style: 4 prognostic + 6 forcing + 2 static
 
-Some migrated configs changed both format and task definition. In particular, several `*_small`, `*_medium`, `*_large`, `*_sweep`, and delayed-merge configs now use the 4+6+2 role-aware setup rather than the older 10+0+2 setup. Those runs are valid head-to-head comparisons within the new schema family, but they are not directly comparable to older 10-target experiments without accounting for the task change.
+Some migrated configs changed both format and task definition. In particular, several `*_small`, `*_medium`, `*_large`, `*_sweep`, and role-aware configs now use the 4+6+2 role-aware setup rather than the older 10+0+2 setup. Those runs are valid head-to-head comparisons within the new schema family, but they are not directly comparable to older 10-target experiments without accounting for the task change.
 
 The current foundation-model direction is the role-aware split:
 

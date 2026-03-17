@@ -7,7 +7,7 @@ This file provides repo-specific guidance for Codex and similar coding agents.
 The active foundation-model direction in this repo is:
 - metadata-first `variables:` configs
 - role-aware variable handling (`prognostic`, `forcing`, `static`)
-- delayed-merge patch embedding as the main challenger
+- role-aware patch embedding as the main challenger
 - checkpoint remapping under variable schema evolution
 
 Do not introduce new config examples using legacy `in_variables`-only style unless backward compatibility is the explicit point.
@@ -28,7 +28,7 @@ Some older baseline configs intentionally keep `10 prognostic + 2 static`. Prese
 ## Checkpoints
 
 - Baseline checkpoint remapping supports variable add / remove / reorder.
-- Delayed-merge remapping also supports role reclassification.
+- Role-aware remapping also supports role reclassification.
 - Output head remapping is prognostic-only. A newly prognostic variable gets average initialization if no old prognostic head exists.
 
 ## Caches
@@ -41,4 +41,4 @@ Some older baseline configs intentionally keep `10 prognostic + 2 static`. Prese
 
 - Keep config comments short and local to the field they explain.
 - Update README / CLAUDE / AGENT docs when behavior changes in a user-visible way.
-- Keep examples aligned with the actual code path, especially for delayed-merge and metadata-first configs.
+- Keep examples aligned with the actual code path, especially for role-aware and metadata-first configs.

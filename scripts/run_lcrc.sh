@@ -27,9 +27,9 @@ make_job_tag() {
         tiny) echo "sf-tn" ;;
         sweep) echo "sf-swp" ;;
         small_forcing) echo "sf-sm-frc" ;;
-        small_delayedmerge) echo "sf-sm-dm" ;;
+        small_roleaware) echo "sf-sm-ra" ;;
         small_multistepfinetune) echo "sf-sm-ft" ;;
-        small_delayedmerge_multistepfinetune) echo "sf-sm-dmft" ;;
+        small_roleaware_multistepfinetune) echo "sf-sm-raft" ;;
         *)
             local sanitized
             local hash

@@ -47,11 +47,13 @@ def _schema_metadata(config):
     }
 
 
-def _required_schema_metadata(state):
+def _required_schema_metadata(state, fallback_config=None):
     missing = [
         field for field in ("in_variables", "num_prognostic", "num_static") if field not in state
     ]
     if missing:
+        if fallback_config is not None:
+            return _schema_metadata(fallback_config)
         raise ValueError(
             "Checkpoint lacks schema metadata (%s). Re-save with current code or add metadata manually."
             % ", ".join(missing)
@@ -76,8 +78,8 @@ def _parse_num_heads(config, num_stages):
     return num_heads
 
 
-def _is_delayed_merge_enabled(config):
-    return bool(config["parameters"].get("delayed_merge_patch_embed", False))
+def _is_role_aware_enabled(config):
+    return bool(config["parameters"].get("role_aware_patch_embed", False))
 
 
 def _cache_variables_match(path, variables, key="variables"):
@@ -114,7 +116,7 @@ def _group_variables(variables, num_prognostic, num_forcing):
     }
 
 
-def _extract_delayed_merge_variable_kernels(old_state, old_groups):
+def _extract_role_aware_variable_kernels(old_state, old_groups):
     kernels = {}
     group_keys = {
         "prognostic": "patch_embed.prog_proj.weight",
@@ -137,14 +139,14 @@ def _adapt_kernel_for_group(weight, source_group, target_group, history_size):
     if target_group == "prognostic":
         if source_group in ("forcing", "static"):
             return weight.unsqueeze(1).repeat(1, history_size, 1, 1) / history_size
-        raise ValueError(f"Unsupported delayed-merge remap from {source_group} to {target_group}.")
+        raise ValueError(f"Unsupported role-aware remap from {source_group} to {target_group}.")
 
     if target_group in ("forcing", "static"):
         if source_group == "prognostic":
             return weight.mean(dim=1)
         if source_group in ("forcing", "static"):
             return weight
-    raise ValueError(f"Unsupported delayed-merge remap from {source_group} to {target_group}.")
+    raise ValueError(f"Unsupported role-aware remap from {source_group} to {target_group}.")
 
 
 def _initialize_group_kernel_from_group_average(old_state, old_groups, target_group, history_size):
@@ -170,11 +172,11 @@ def _initialize_group_kernel_from_group_average(old_state, old_groups, target_gr
                 _adapt_kernel_for_group(source_weight[:, idx], source_group, target_group, history_size)
             )
     if not all_candidates:
-        raise ValueError(f"Cannot initialize delayed-merge {target_group} branch: checkpoint has no source kernels.")
+        raise ValueError(f"Cannot initialize role-aware {target_group} branch: checkpoint has no source kernels.")
     return torch.stack(all_candidates, dim=0).mean(dim=0)
 
 
-def remap_delayed_merge_checkpoint(
+def remap_role_aware_checkpoint(
     old_state,
     old_variables,
     new_variables,
@@ -189,7 +191,7 @@ def remap_delayed_merge_checkpoint(
 
     old_groups = _group_variables(old_variables, old_num_prognostic, old_num_forcing)
     new_groups = _group_variables(new_variables, new_num_prognostic, new_num_forcing)
-    old_var_kernels = _extract_delayed_merge_variable_kernels(old_state, old_groups)
+    old_var_kernels = _extract_role_aware_variable_kernels(old_state, old_groups)
     conv_keys = {
         "prognostic": "patch_embed.prog_proj.weight",
         "forcing": "patch_embed.force_proj.weight",
@@ -203,7 +205,7 @@ def remap_delayed_merge_checkpoint(
         if not old_has:
             if new_names:
                 raise ValueError(
-                    f"Checkpoint is missing delayed-merge parameter {key}; cannot remap {group} inputs."
+                    f"Checkpoint is missing role-aware parameter {key}; cannot remap {group} inputs."
                 )
             continue
         if not new_names:
@@ -637,7 +639,7 @@ class trainer:
             use_fused_attn = self.config["parameters"]["use_fused_attn"]
         else:
             use_fused_attn = False
-        delayed_merge_patch_embed = _is_delayed_merge_enabled(self.config)
+        role_aware_patch_embed = _is_role_aware_enabled(self.config)
         num_stages = len(self.config["parameters"]["depths"].split())
         num_heads = _parse_num_heads(self.config, num_stages)
         if embed_dim % num_heads[0] != 0:
@@ -663,7 +665,7 @@ class trainer:
                 num_prognostic=self.num_prognostic,
                 num_forcing=self.num_forcing,
                 num_static=self.num_static,
-                delayed_merge_patch_embed=delayed_merge_patch_embed,
+                role_aware_patch_embed=role_aware_patch_embed,
             ).to(self.device, dtype=torch.get_default_dtype())
         elif self.config["parameters"]["model"] == "swinrope":
             from models.swin_transformer_rope import RoPESwinTransformer
@@ -687,7 +689,7 @@ class trainer:
                 num_prognostic=self.num_prognostic,
                 num_forcing=self.num_forcing,
                 num_static=self.num_static,
-                delayed_merge_patch_embed=delayed_merge_patch_embed,
+                role_aware_patch_embed=role_aware_patch_embed,
                 rope_theta=10.0,
                 rope_mixed=True,
             ).to(self.device, dtype=torch.get_default_dtype())
@@ -902,11 +904,11 @@ class trainer:
         )
         schema_changed = False
         if modelonly:
-            old_schema = _required_schema_metadata(state)
+            old_schema = _required_schema_metadata(state, fallback_config=self.config)
             new_schema = _schema_metadata(self.config)
             if old_schema != new_schema:
-                if _is_delayed_merge_enabled(self.config):
-                    state["model_state"], report = remap_delayed_merge_checkpoint(
+                if _is_role_aware_enabled(self.config):
+                    state["model_state"], report = remap_role_aware_checkpoint(
                         state["model_state"],
                         old_schema["in_variables"],
                         new_schema["in_variables"],

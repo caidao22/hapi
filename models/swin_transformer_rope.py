@@ -324,7 +324,7 @@ class RoPESwinTransformer(SwinTransformerV2):
         **kwargs: All other arguments are forwarded to
             :class:`SwinTransformerV2`. ``ape`` defaults to False since
             RoPE handles position encoding. Patch embedding selection,
-            including ``delayed_merge_patch_embed=True``, is inherited from
+            including ``role_aware_patch_embed=True``, is inherited from
             :class:`SwinTransformerV2`.
     """
 
