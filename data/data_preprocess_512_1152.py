@@ -5,8 +5,8 @@
 import numpy as np
 import xarray as xr
 import xesmf as xe  # for regridding
-from tqdm import tqdm
-from multiprocessing import Pool, set_start_method
+import time
+from concurrent.futures import ProcessPoolExecutor
 import os
 import pandas as pd
 import argparse
@@ -42,6 +42,18 @@ parser.add_argument(
     "--skip_meta",
     action="store_true",
     help="Skip date/lat/lon metadata export.",
+)
+parser.add_argument(
+    "--era5_workers",
+    type=int,
+    default=1,
+    help="Number of parallel ERA5 worker processes. Use 1 to avoid GRIB/regridding memory pressure.",
+)
+parser.add_argument(
+    "--streamflow_workers",
+    type=int,
+    default=None,
+    help="Number of parallel streamflow worker processes. Defaults to one per selected variable.",
 )
 args = parser.parse_args()
 
@@ -94,18 +106,18 @@ lat_start, lat_end = 49.975, 24.425
 eps = 1e-5  # small value to include the boundary points
 
 
-def regrid_to_glofas(ds):
-    lon_new = np.arange(lon_start, lon_end + 0.05, 0.05)  # step = 0.1
-    lat_new = np.arange(lat_start, lat_end - 0.05, -0.05)  # step = -0.1 (north → south)
-    target_grid = xr.Dataset(
-        {
-            "longitude": (["longitude"], lon_new),
-            "latitude": (["latitude"], lat_new),
-        }
-    )
-    regridder = xe.Regridder(ds, target_grid, method="bilinear")
-    ds_regrid = regridder(ds)
-    return ds_regrid
+def regrid_to_glofas(ds, _cache={}):
+    """Regrid to GloFAS target grid, caching the regridder per source grid shape."""
+    src_key = (ds.sizes.get("latitude"), ds.sizes.get("longitude"))
+    if src_key not in _cache:
+        target_grid = xr.Dataset(
+            {
+                "longitude": (["longitude"], np.arange(lon_start, lon_end + 0.05, 0.05)),  # step = 0.1
+                "latitude": (["latitude"], np.arange(lat_start, lat_end - 0.05, -0.05)),  # step = -0.1 (north → south)
+            }
+        )
+        _cache[src_key] = xe.Regridder(ds, target_grid, method="bilinear")
+    return _cache[src_key](ds)
 
 
 def LeapYearsBefore(year):
@@ -158,58 +170,71 @@ def process_uparea():
 #########################
 def process_era5_variable(varname):
     pid = os.getpid()
-    print(f"Process {pid} is processing {varname}")
+    print(f"[{varname}] pid={pid} starting ({len(years_list)} years)", flush=True)
     data_list = []
-    for year in tqdm(years_list, leave=False):
-        ds1 = xr.load_dataset(
-            f"/lcrc/project/generative_hydrology/flood_model/data/COPERNICUS_DATA/{varname}/{varname}_{year}.grib",
-            engine="cfgrib",
-            decode_timedelta=True,
-        )
-        ds1 = regrid_to_glofas(ds1)
-        # Compute the time slice for this year, clamped to the requested date range
-        year_slice_start = max(date_start, pd.Timestamp(f"{year}-01-01"))
-        year_slice_end = min(date_end, pd.Timestamp(f"{year}-12-31"))
-        # The data files for some variables contain data for the last day of 1999. Some data files do not have the step dimension and instead flatten this dimension with the time dimension. Thus we select data based on a date range.
-        for var in ds1.data_vars:
-            ds1_slice = ds1[var].sel(
-                time=slice(str(year_slice_start.date()), str(year_slice_end.date()))
-            ).load()
-            if (
-                ds1_slice.data.ndim == 4
-            ):  # data with step (1-24) are accumulated hourly and reset daily
-                # decumulate data to every n hours
-                ds1_slice_data = np.diff(
-                    ds1_slice.data[:, n - 1 :: n, :, :], axis=1, prepend=0
-                )  # must be one liner, there is a bug if done with multiple steps
-            else:
-                ds1_slice_data = np.nanmean(
-                    ds1_slice.data.reshape(
-                         -1, n, ds1_slice.data.shape[1], ds1_slice.data.shape[2]
-                     ),
-                     axis=1,
-                )
-            data3d = ds1_slice_data.reshape(
-                -1, ds1_slice_data.shape[-2], ds1_slice_data.shape[-1]
-            )  # flatten time and (possible) step dimensions
-            if varname != "2m_temperature" and np.nanmin(data3d) < 0:
-                print(f"Clipping negative values for {varname} year {year}")
-                data3d = data3d.clip(0)
-            print(f"    year {year} var {var} max {np.nanmax(data3d)}")
-            data_list.append(np.nan_to_num(data3d))  # masked_invalid
+    try:
+        for yi, year in enumerate(years_list):
+            t0 = time.time()
+            print(f"[{varname}] loading year {year} ({yi+1}/{len(years_list)})...", flush=True)
+            ds1 = xr.load_dataset(
+                f"/lcrc/project/generative_hydrology/flood_model/data/COPERNICUS_DATA/{varname}/{varname}_{year}.grib",
+                engine="cfgrib",
+                decode_timedelta=True,
+            )
+            try:
+                ds1 = regrid_to_glofas(ds1)
+                # Compute the time slice for this year, clamped to the requested date range
+                year_slice_start = max(date_start, pd.Timestamp(f"{year}-01-01"))
+                year_slice_end = min(date_end, pd.Timestamp(f"{year}-12-31"))
+                # The data files for some variables contain data for the last day of 1999. Some data files do not have the step dimension and instead flatten this dimension with the time dimension. Thus we select data based on a date range.
+                for var in ds1.data_vars:
+                    ds1_slice = ds1[var].sel(
+                        time=slice(str(year_slice_start.date()), str(year_slice_end.date()))
+                    ).load()
+                    if (
+                        ds1_slice.data.ndim == 4
+                    ):  # data with step (1-24) are accumulated hourly and reset daily
+                        # decumulate data to every n hours
+                        ds1_slice_data = np.diff(
+                            ds1_slice.data[:, n - 1 :: n, :, :], axis=1, prepend=0
+                        )  # must be one liner, there is a bug if done with multiple steps
+                    else:
+                        ds1_slice_data = np.nanmean(
+                            ds1_slice.data.reshape(
+                                 -1, n, ds1_slice.data.shape[1], ds1_slice.data.shape[2]
+                             ),
+                             axis=1,
+                        )
+                    data3d = ds1_slice_data.reshape(
+                        -1, ds1_slice_data.shape[-2], ds1_slice_data.shape[-1]
+                    )  # flatten time and (possible) step dimensions
+                    if varname != "2m_temperature" and np.nanmin(data3d) < 0:
+                        print(f"[{varname}] clipping negative values for year {year}", flush=True)
+                        data3d = data3d.clip(0)
+                    elapsed = time.time() - t0
+                    print(f"[{varname}] year {year} var {var} max={np.nanmax(data3d):.4g} ({elapsed:.1f}s)", flush=True)
+                    data_list.append(np.asarray(np.nan_to_num(data3d), dtype=np.float32))
+            finally:
+                ds1.close()
+    except Exception as exc:
+        print(f"[{varname}] failed: {type(exc).__name__}: {exc}", flush=True)
+        raise
     dshape = data_list[-1].shape
     data_all = np.concatenate(data_list).reshape(-1, dshape[-2], dshape[-1])
+    del data_list
     np.save(
         f"{folder_path}/{varname}_{n}hr_{date_range_label}.npy",
-        data_all.astype(np.float32),
+        data_all,
     )
+    print(f"[{varname}] done, shape={data_all.shape}", flush=True)
 
 ####################
 #  process meta data
 ####################
 def process_meta(varname):
     dates_list = []
-    for year in tqdm(years_list, leave=False):
+    for yi, year in enumerate(years_list):
+        print(f"[meta] loading year {year} ({yi+1}/{len(years_list)})...", flush=True)
         ds1 = xr.open_dataset(
             f"/lcrc/project/generative_hydrology/flood_model/data/COPERNICUS_DATA/{varname}/{varname}_{year}.grib",
             engine="cfgrib",
@@ -274,8 +299,12 @@ def resolve_variables(cli_variables, default_variables, base_dir):
 #  process stream flow data
 ###########################
 def process_streamflow_variable(varname):
+    pid = os.getpid()
+    print(f"[{varname}] pid={pid} starting ({len(years_list)} years)", flush=True)
     data_list = []
-    for year in tqdm(years_list, leave=False):
+    for yi, year in enumerate(years_list):
+        t0 = time.time()
+        print(f"[{varname}] loading year {year} ({yi+1}/{len(years_list)})...", flush=True)
         ds1 = xr.load_dataset(
             f"/lcrc/project/generative_hydrology/flood_model/data/LIS/{varname}/{varname}_{year}.grib",
             engine="cfgrib",
@@ -293,14 +322,17 @@ def process_streamflow_variable(varname):
                 time=slice(str(year_slice_start.date()), str(year_slice_end.date()))
             )
             data3d = ds1_slice.values
-            print(data3d.shape)
+            elapsed = time.time() - t0
+            print(f"[{varname}] year {year} shape={data3d.shape} ({elapsed:.1f}s)", flush=True)
             data_list.append(np.nan_to_num(data3d))  # masked_invalid
+        ds1.close()
     dshape = data_list[-1].shape
     data_all = np.concatenate(data_list).reshape(-1, dshape[-2], dshape[-1])
     np.save(
         f"{folder_path}/{varname}_{n}hr_{date_range_label}.npy",
         data_all.astype(np.float32),
     )
+    print(f"[{varname}] done, shape={data_all.shape}", flush=True)
 
 
 if __name__ == "__main__":
@@ -321,10 +353,14 @@ if __name__ == "__main__":
     if not args.skip_meta and era5_variables:
         process_meta(era5_variables[0])
 
-    set_start_method("spawn", force=True)
     if era5_variables:
-        with Pool(processes=max(1, len(era5_variables)//2)) as pool:
-            pool.map(process_era5_variable, era5_variables)
+        era5_workers = max(1, min(args.era5_workers, len(era5_variables)))
+        print(f"[era5] variables={era5_variables} workers={era5_workers}", flush=True)
+        with ProcessPoolExecutor(max_workers=era5_workers) as pool:
+            list(pool.map(process_era5_variable, era5_variables))
     if streamflow_variables:
-        with Pool(processes=len(streamflow_variables)) as pool:
-            pool.map(process_streamflow_variable, streamflow_variables)
+        streamflow_workers = args.streamflow_workers or len(streamflow_variables)
+        streamflow_workers = max(1, min(streamflow_workers, len(streamflow_variables)))
+        print(f"[streamflow] variables={streamflow_variables} workers={streamflow_workers}", flush=True)
+        with ProcessPoolExecutor(max_workers=streamflow_workers) as pool:
+            list(pool.map(process_streamflow_variable, streamflow_variables))
