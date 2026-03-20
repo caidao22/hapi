@@ -1050,6 +1050,80 @@ class RoleAwarePatchEmbed(nn.Module):
         return flops
 
 
+class HybridRoleAwarePatchEmbed(nn.Module):
+    """Hybrid patch embedding with both role-aware and monolithic paths.
+
+    The role-aware branch preserves prognostic / forcing / static structure,
+    while the monolithic branch keeps the original unrestricted early
+    cross-variable mixing. Their patch-resolution outputs are fused before the
+    backbone.
+    """
+
+    def __init__(
+        self,
+        img_size=224,
+        patch_size=4,
+        in_chans=3,
+        num_prognostic=1,
+        num_forcing=0,
+        num_static=0,
+        embed_dim=96,
+        history_size=2,
+        norm_layer=None,
+    ):
+        super().__init__()
+        self.role_aware = RoleAwarePatchEmbed(
+            img_size=img_size,
+            patch_size=patch_size,
+            num_prognostic=num_prognostic,
+            num_forcing=num_forcing,
+            num_static=num_static,
+            embed_dim=embed_dim,
+            history_size=history_size,
+            norm_layer=None,
+        )
+        self.monolithic = PatchEmbed(
+            img_size=img_size,
+            patch_size=patch_size,
+            in_chans=in_chans,
+            embed_dim=embed_dim,
+            history_size=history_size,
+            norm_layer=None,
+        )
+        self.img_size = self.role_aware.img_size
+        self.patch_size = self.role_aware.patch_size
+        self.patches_resolution = self.role_aware.patches_resolution
+        self.num_patches = self.role_aware.num_patches
+        self.embed_dim = embed_dim
+        self.fuse = nn.Sequential(
+            nn.Linear(embed_dim * 2, embed_dim * 2, bias=False),
+            nn.GELU(),
+            nn.Linear(embed_dim * 2, embed_dim, bias=False),
+        )
+        if norm_layer is not None:
+            self.norm = norm_layer(embed_dim)
+        else:
+            self.norm = None
+
+    def forward(self, x):
+        role_feat = self.role_aware(x)
+        mono_feat = self.monolithic(x)
+        x = torch.cat([role_feat, mono_feat], dim=-1)
+        x = self.fuse(x)
+        if self.norm is not None:
+            x = self.norm(x)
+        return x
+
+    def flops(self):
+        Ho, Wo = self.patches_resolution
+        flops = self.role_aware.flops() + self.monolithic.flops()
+        flops += Ho * Wo * (self.embed_dim * 2) * (self.embed_dim * 2)
+        flops += Ho * Wo * (self.embed_dim * 2) * self.embed_dim
+        if self.norm is not None:
+            flops += Ho * Wo * self.embed_dim
+        return flops
+
+
 class PatchUnembed(nn.Module):
     r"""Image to Patch Unembedding
 
@@ -1198,9 +1272,10 @@ class SwinTransformerV2(nn.Module):
 
         # split image into non-overlapping patches
         if role_aware_patch_embed:
-            self.patch_embed = RoleAwarePatchEmbed(
+            self.patch_embed = HybridRoleAwarePatchEmbed(
                 img_size=img_size,
                 patch_size=patch_size,
+                in_chans=in_chans,
                 num_prognostic=num_prognostic if num_prognostic is not None else in_chans,
                 num_forcing=num_forcing,
                 num_static=num_static,
