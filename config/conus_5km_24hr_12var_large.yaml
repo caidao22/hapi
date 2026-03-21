@@ -1,35 +1,32 @@
-group: multivar_5km_24hr_dt1_lcrc_gated_mar01_small_roleaware
 steps: 1
 step_interval_tag: 24hr
 batch_size: 8
-# Variable ordering is derived from roles during config normalization:
-# prognostic -> forcing -> static. Keep targets within the prognostic block.
+# Role order is normalized as prognostic -> forcing -> static.
+# This family predicts 4 GloFAS targets, uses 6 ERA5 forcings, and keeps 2 static fields as context.
 variables:
   - name: river_discharge_in_the_last_24_hours
     role: prognostic
     norm: log1p
     target: true
-    # Per-target uncertainty/prior settings replace the old positional
-    # init_log_vars/prior_weights lists for metadata-first configs.
-    init_log_var: -4.66
+    init_log_var: -1.24
     prior_weight: 5.0
   - name: runoff_water_equivalent
     role: prognostic
     norm: log1p
     target: true
-    init_log_var: -3.51
+    init_log_var: -2.23
     prior_weight: 1.0
   - name: snow_depth_water_equivalent
     role: prognostic
     norm: log1p
     target: true
-    init_log_var: -3.74
+    init_log_var: -2.09
     prior_weight: 1.0
   - name: soil_wetness_index
     role: prognostic
     norm: minmax
     target: true
-    init_log_var: -5.28
+    init_log_var: -3.21
     prior_weight: 1.0
   - name: runoff
     role: forcing
@@ -49,16 +46,17 @@ variables:
   - name: 2m_temperature
     role: forcing
     norm: std
-  # Static variables are 2D context fields. They are loaded once and are not predicted.
   - name: dem
     role: static
     norm: std
   - name: uparea
     role: static
     norm: log1p
-inputdir: /lcrc/project/generative_hydrology/hongzh/5km
+inputdir: /lcrc/project/generative_hydrology/hongzh/conus_5km
 date_range: '2005-2024'
-outdir: multivar_5km_24hr_dt1_lcrc_gated_mar01_small_roleaware
+#outdir: ./multivar_5km_24hr_dt1_lcrc_dec05
+# Optional: omit group to default to the final path component of outdir.
+outdir: conus_5km_24hr_dt1_lcrc_gated_mar18_large
 hot_start: true
 fine_tune: false
 wandblogger: false
@@ -72,14 +70,11 @@ amp: true
 #### Model parameters ####
 parameters:
   model: swinrope # swinv2 or swinrope. swinv2 uses ape. swinrope uses rope
-  # Role-aware patch embedding keeps prognostic / forcing / static inputs
-  # in separate branches until after role-specific front-end projections.
-  role_aware_patch_embed: true
-  patch_size: 2
-  embed_dim: 192
-  window_size: 8
-  depths: '1 2 4'
-  epochs: 2000
+  patch_size: 4
+  embed_dim: 240
+  window_size: 4
+  depths: '3 3 8'
+  epochs: 18000
   warmup_epochs: 2
   weight_decay: 1e-8 # unused
   base_lr: 5e-04

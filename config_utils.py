@@ -1,4 +1,52 @@
+import copy
+import os
+
+from ruamel.yaml import YAML
+
+
+def _deep_merge_dicts(base, override):
+    merged = copy.deepcopy(base)
+    for key, value in override.items():
+        if (
+            key in merged
+            and isinstance(merged[key], dict)
+            and isinstance(value, dict)
+        ):
+            merged[key] = _deep_merge_dicts(merged[key], value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
+def load_yaml_config(path):
+    yaml = YAML()
+    abs_path = os.path.abspath(path)
+    with open(abs_path) as stream:
+        config = yaml.load(stream)
+
+    base = config.pop("base", None)
+    if base:
+        base_path = os.path.abspath(os.path.join(os.path.dirname(abs_path), base))
+        if base_path == abs_path:
+            raise ValueError(f"Config base cannot reference itself: {path}")
+        base_config = load_yaml_config(base_path)
+        config = _deep_merge_dicts(base_config, config)
+
+    return config
+
+
+def save_yaml_config(config, path):
+    yaml = YAML()
+    yaml.default_flow_style = False
+    with open(path, "w") as stream:
+        yaml.dump(config, stream)
+
+
 def normalize_variable_config(config):
+    outdir = config.get("outdir")
+    if outdir and "group" not in config:
+        config["group"] = os.path.basename(os.path.normpath(str(outdir)))
+
     if "variables" not in config:
         return config
 

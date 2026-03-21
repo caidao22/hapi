@@ -4,11 +4,10 @@ import timeit
 import numpy as np
 import shutil
 import argparse
-from ruamel.yaml import YAML
 import os
 from distributed import DistributedSetup, ismain, islocalmain, barrier, all_reduce_scalar, all_gather_varlen
 import xarray as xr
-from config_utils import normalize_variable_config, validate_variable_config
+from config_utils import load_yaml_config, normalize_variable_config, validate_variable_config
 
 # from dataloader import get_dataloaders
 # from swin_transformer_v2 import SwinTransformerV2
@@ -247,9 +246,7 @@ if __name__ == "__main__":
     parser.add_argument("--yaml_config", default="./config/singlestep.yaml", type=str)
     args = parser.parse_args()
 
-    with open(os.path.abspath(args.yaml_config)) as stream:
-        yaml = YAML()
-        config = yaml.load(stream)
+    config = load_yaml_config(args.yaml_config)
     config = normalize_variable_config(config)
     config = validate_variable_config(config)
     infer = inference(config, args)

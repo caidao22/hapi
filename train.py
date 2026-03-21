@@ -8,14 +8,18 @@ import timeit
 import numpy as np
 import shutil
 import argparse
-from ruamel.yaml import YAML
 import math
 import os
 import wandb
 
 from lr_scheduler import build_scheduler
 from dataloader import get_dataloaders
-from config_utils import normalize_variable_config, validate_variable_config
+from config_utils import (
+    load_yaml_config,
+    normalize_variable_config,
+    save_yaml_config,
+    validate_variable_config,
+)
 
 import torch.distributed as dist
 from distributed import (
@@ -1219,11 +1223,11 @@ if __name__ == "__main__":
     parser.add_argument("--gpu_prof", action="store_true", help="track per-epoch GPU compute time")
     args = parser.parse_args()
 
-    with open(os.path.abspath(args.yaml_config)) as stream:
-        yaml = YAML()
-        config = yaml.load(stream)
+    config = load_yaml_config(args.yaml_config)
     config = normalize_variable_config(config)
     config = validate_variable_config(config)
+    os.makedirs(config["outdir"], exist_ok=True)
+    save_yaml_config(config, os.path.join(config["outdir"], "config.resolved.yaml"))
     if not args.mem_prof:
         tr = trainer(config, args)
         tr.train()

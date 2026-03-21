@@ -16,7 +16,7 @@
 # Use the derived JOB_TAG below instead of the raw VARIANT for long names.
 #
 # Convention:
-#   config  = config/singlestep_5km_24hr_12var_${VARIANT}.yaml
+#   config  = config/conus_5km_24hr_12var_${VARIANT}.yaml
 #   log dir = job_logs_${VARIANT}/
 
 make_job_tag() {
@@ -50,7 +50,7 @@ fi
 
 cd ${PBS_O_WORKDIR:-.}
 
-CONFIG="config/singlestep_5km_24hr_12var_${VARIANT}.yaml"
+CONFIG="config/conus_5km_24hr_12var_${VARIANT}.yaml"
 LOG_DIR="job_logs_${VARIANT}"
 JOB_TAG=$(make_job_tag "$VARIANT")
 

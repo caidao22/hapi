@@ -42,10 +42,14 @@ if args.create_sweep:
     sweep_id = wandb.sweep(sweep=sweep_configuration, project="swin-flood-arch-sweep")
     print(f"SWEEP_ID={sweep_id}")
 else:
-    from ruamel.yaml import YAML
     import torch
     from train import trainer
-    from config_utils import normalize_variable_config, validate_variable_config
+    from config_utils import (
+        load_yaml_config,
+        normalize_variable_config,
+        save_yaml_config,
+        validate_variable_config,
+    )
 
     if args.sweep_id is None:
         # Create a new sweep and immediately run an agent
@@ -58,9 +62,7 @@ else:
             entity = api.default_entity
             sweep_id = f"{entity}/swin-flood-arch-sweep/{sweep_id}"
 
-    with open(os.path.abspath(args.yaml_config)) as stream:
-        yaml = YAML()
-        config = yaml.load(stream)
+    config = load_yaml_config(args.yaml_config)
     config = normalize_variable_config(config)
     config = validate_variable_config(config)
     config["inputdir"] = "/lcrc/project/generative_hydrology/hongzh/5km_small"
@@ -71,6 +73,8 @@ else:
     config["save_checkpoint"] = False
     config["wandblogger"] = True
     config["wandb_project"] = "swin-flood-arch-sweep"
+    os.makedirs(config["outdir"], exist_ok=True)
+    save_yaml_config(config, os.path.join(config["outdir"], "config.resolved.yaml"))
     # Disable mmapdir to avoid read-write conflicts between parallel agents
     # sharing the same scratch files. The sweep dataset is small enough to
     # fit in memory.

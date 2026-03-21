@@ -1,4 +1,3 @@
-group: multivar_5km_24hr_dt1_lcrc_gated_mar01_small
 steps: 1
 step_interval_tag: 24hr
 batch_size: 8
@@ -53,10 +52,10 @@ variables:
   - name: uparea
     role: static
     norm: log1p
-inputdir: /lcrc/project/generative_hydrology/hongzh/5km
+inputdir: /lcrc/project/generative_hydrology/hongzh/conus_5km
 date_range: '2005-2024'
-#outdir: ./multivar_5km_24hr_dt1_lcrc_dec05
-outdir: multivar_5km_24hr_dt1_lcrc_gated_mar01_small
+# Optional: omit group to default to the final path component of outdir.
+outdir: conus_5km_24hr_dt1_lcrc_gated_mar18_small
 hot_start: true
 fine_tune: false
 wandblogger: false

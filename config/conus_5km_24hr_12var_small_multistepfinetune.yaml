@@ -1,0 +1,14 @@
+base: conus_5km_24hr_12var_small.yaml
+
+steps: 3
+# Optional: omit group to default to the final path component of outdir.
+outdir: ./conus_5km_24hr_dt1_lcrc_gated_ft_mar18_small
+pretraindir: ./conus_5km_24hr_dt1_lcrc_gated_mar18_small
+fine_tune: true
+
+parameters:
+  epochs: 500
+  warmup_epochs: 0
+  base_lr: 1e-05
+  min_lr: 1e-08
+  lr_scheduler_epochs_per_cycle: 500

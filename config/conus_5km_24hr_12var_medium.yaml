@@ -1,33 +1,32 @@
-group: multivar_5km_24hr_dt1_lcrc_gated_ft_mar12_small
-steps: 3
+steps: 1
 step_interval_tag: 24hr
 batch_size: 8
 # Role order is normalized as prognostic -> forcing -> static.
-# This multistep fine-tune variant keeps the 4-target / 6-forcing / 2-static layout.
+# This family predicts 4 GloFAS targets, uses 6 ERA5 forcings, and keeps 2 static fields as context.
 variables:
   - name: river_discharge_in_the_last_24_hours
     role: prognostic
     norm: log1p
     target: true
-    init_log_var: -4.66
+    init_log_var: -1.24
     prior_weight: 5.0
   - name: runoff_water_equivalent
     role: prognostic
     norm: log1p
     target: true
-    init_log_var: -3.51
+    init_log_var: -2.23
     prior_weight: 1.0
   - name: snow_depth_water_equivalent
     role: prognostic
     norm: log1p
     target: true
-    init_log_var: -3.74
+    init_log_var: -2.09
     prior_weight: 1.0
   - name: soil_wetness_index
     role: prognostic
     norm: minmax
     target: true
-    init_log_var: -5.28
+    init_log_var: -3.21
     prior_weight: 1.0
   - name: runoff
     role: forcing
@@ -53,12 +52,13 @@ variables:
   - name: uparea
     role: static
     norm: log1p
-inputdir: /lcrc/project/generative_hydrology/hongzh/5km
+inputdir: /lcrc/project/generative_hydrology/hongzh/conus_5km
 date_range: '2005-2024'
-outdir: ./multivar_5km_24hr_dt1_lcrc_gated_ft_mar12_small
+#outdir: ./multivar_5km_24hr_dt1_lcrc_dec05
+# Optional: omit group to default to the final path component of outdir.
+outdir: conus_5km_24hr_dt1_lcrc_gated_mar18_medium
 hot_start: true
-pretraindir: ./multivar_5km_24hr_dt1_lcrc_gated_mar01_small
-fine_tune: true
+fine_tune: false
 wandblogger: false
 no_validation: false
 loss: wmae # wmae, wmse, or any PyTorch nn loss (e.g., MSELoss, L1Loss, HuberLoss, SmoothL1Loss)
@@ -71,17 +71,17 @@ amp: true
 parameters:
   model: swinrope # swinv2 or swinrope. swinv2 uses ape. swinrope uses rope
   patch_size: 2
-  embed_dim: 192
+  embed_dim: 240
   window_size: 8
-  depths: '1 2 4'
-  epochs: 500
-  warmup_epochs: 0
+  depths: '1 1 4'
+  epochs: 18000
+  warmup_epochs: 2
   weight_decay: 1e-8 # unused
-  base_lr: 1e-05
+  base_lr: 5e-04
   warmup_lr: 1e-08
-  min_lr: 1e-08
+  min_lr: 1e-07
   lr_scheduler_name: cosine
-  lr_scheduler_epochs_per_cycle: 500
+  lr_scheduler_epochs_per_cycle: 20
   lr_scheduler_decay_epochs: 20 # only for step lr
   lr_scheduler_decay_rate: 0.1 # only for step lr
   lr_scheduler_multisteps: []
