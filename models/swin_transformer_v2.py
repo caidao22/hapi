@@ -966,7 +966,12 @@ class RoleAwarePatchEmbed(nn.Module):
             else None
         )
         self.force_proj = (
-            nn.Conv2d(num_forcing, embed_dim, kernel_size=patch_size, stride=patch_size)
+            nn.Conv3d(
+                num_forcing,
+                embed_dim,
+                kernel_size=(history_size,) + patch_size,
+                stride=(history_size,) + patch_size,
+            )
             if num_forcing > 0
             else None
         )
@@ -980,7 +985,12 @@ class RoleAwarePatchEmbed(nn.Module):
             nn.GELU(),
             nn.Linear(embed_dim * 3, embed_dim * 3, bias=False),
         )
-        self.fuse = nn.Linear(embed_dim * 3, embed_dim, bias=False)
+        self.role_gate = nn.Sequential(
+            nn.Linear(embed_dim * 3, embed_dim, bias=False),
+            nn.GELU(),
+            nn.Linear(embed_dim, 3, bias=True),
+        )
+        self.fuse = nn.Linear(embed_dim, embed_dim, bias=False)
         if norm_layer is not None:
             self.norm = norm_layer(embed_dim)
         else:
@@ -1013,9 +1023,12 @@ class RoleAwarePatchEmbed(nn.Module):
         if self.force_proj is None:
             force_feat = self._empty_group(B, self.patches_resolution[0], self.patches_resolution[1], x)
         else:
-            force_feat = forcing_input[:, :, -1]
-            force_feat = self.force_proj(force_feat)
-            force_feat = rearrange(force_feat, "B C H W -> B H W C")
+            force_feat = self.force_proj(forcing_input)
+            if force_feat.shape[2] != 1:
+                raise ValueError(
+                    f"RoleAwarePatchEmbed expects the forcing temporal projection to collapse to T=1, got T={force_feat.shape[2]}."
+                )
+            force_feat = rearrange(force_feat, "B C T H W -> B H W (C T)")
 
         static_input = x[:, forcing_end : forcing_end + self.num_static]
         if self.static_proj is None:
@@ -1027,7 +1040,13 @@ class RoleAwarePatchEmbed(nn.Module):
 
         x = torch.cat([prog_feat, force_feat, static_feat], dim=-1)
         x = self.cross_role_mixer(x) + x
-        x = self.fuse(x)
+        gate = torch.softmax(self.role_gate(x), dim=-1)
+        fused = (
+            gate[..., 0:1] * prog_feat
+            + gate[..., 1:2] * force_feat
+            + gate[..., 2:3] * static_feat
+        )
+        x = self.fuse(fused)
         if self.norm is not None:
             x = self.norm(x)
         return x
@@ -1039,12 +1058,15 @@ class RoleAwarePatchEmbed(nn.Module):
         if self.num_prognostic > 0:
             flops += Ho * Wo * self.embed_dim * self.num_prognostic * patch_area * self.history_size
         if self.num_forcing > 0:
-            flops += Ho * Wo * self.embed_dim * self.num_forcing * patch_area
+            flops += Ho * Wo * self.embed_dim * self.num_forcing * patch_area * self.history_size
         if self.num_static > 0:
             flops += Ho * Wo * self.embed_dim * self.num_static * patch_area
         flops += Ho * Wo * (self.embed_dim * 3) * (self.embed_dim * 3)
         flops += Ho * Wo * (self.embed_dim * 3) * (self.embed_dim * 3)
         flops += Ho * Wo * (self.embed_dim * 3) * self.embed_dim
+        flops += Ho * Wo * self.embed_dim * 3
+        flops += Ho * Wo * self.embed_dim * 3
+        flops += Ho * Wo * self.embed_dim * self.embed_dim
         if self.norm is not None:
             flops += Ho * Wo * self.embed_dim
         return flops
