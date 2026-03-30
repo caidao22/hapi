@@ -8,25 +8,25 @@ variables:
     role: prognostic
     norm: log1p
     target: true
-    init_log_var: -4.66
+    init_log_var: -4.24
     prior_weight: 5.0
   - name: runoff_water_equivalent
     role: prognostic
     norm: log1p
     target: true
-    init_log_var: -3.51
+    init_log_var: -3.17
     prior_weight: 1.0
   - name: snow_depth_water_equivalent
     role: prognostic
     norm: log1p
     target: true
-    init_log_var: -3.74
+    init_log_var: -3.00
     prior_weight: 1.0
   - name: soil_wetness_index
     role: prognostic
     norm: minmax
     target: true
-    init_log_var: -5.28
+    init_log_var: -4.48
     prior_weight: 1.0
   - name: runoff
     role: forcing
