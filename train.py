@@ -132,8 +132,41 @@ def _extract_role_aware_variable_kernels(old_state, old_groups):
             continue
         weight = old_state[key]
         for idx, name in enumerate(old_groups[group]):
-            kernels[name] = {"group": group, "weight": weight[:, idx].clone()}
+            kernels[name] = {
+                "group": group,
+                "weight": _normalize_role_aware_kernel_shape(weight[:, idx].clone(), group),
+            }
     return kernels
+
+
+def _normalize_role_aware_kernel_shape(weight, group):
+    if group == "prognostic":
+        if weight.ndim != 4:
+            raise ValueError(
+                f"Expected prognostic role-aware kernel to have 4 dims [E, T, Ph, Pw], got {tuple(weight.shape)}."
+            )
+        return weight
+    if group == "forcing":
+        if weight.ndim == 4:
+            return weight
+        if weight.ndim == 3:
+            return weight.unsqueeze(1)
+        raise ValueError(
+            f"Expected forcing role-aware kernel to have 3 or 4 dims, got {tuple(weight.shape)}."
+        )
+    if group == "static":
+        if weight.ndim == 3:
+            return weight
+        if weight.ndim == 4:
+            if weight.shape[1] != 1:
+                raise ValueError(
+                    f"Cannot collapse static role-aware kernel with temporal dim {weight.shape[1]} to 2D."
+                )
+            return weight[:, 0]
+        raise ValueError(
+            f"Expected static role-aware kernel to have 3 or 4 dims, got {tuple(weight.shape)}."
+        )
+    raise ValueError(f"Unknown group {group}.")
 
 
 def _adapt_kernel_for_group(weight, source_group, target_group, history_size):
@@ -161,7 +194,15 @@ def _initialize_group_kernel_from_group_average(old_state, old_groups, target_gr
     }
     key = group_keys[target_group]
     if key in old_state and old_groups[target_group]:
-        return old_state[key][:, : len(old_groups[target_group])].mean(dim=1)
+        group_weight = old_state[key][:, : len(old_groups[target_group])]
+        group_weight = torch.stack(
+            [
+                _normalize_role_aware_kernel_shape(group_weight[:, idx], target_group)
+                for idx in range(group_weight.shape[1])
+            ],
+            dim=0,
+        )
+        return group_weight.mean(dim=0)
 
     all_candidates = []
     for source_group, source_key in group_keys.items():
@@ -336,6 +377,7 @@ def _print_migration_report(report):
     print(f"  Copied: {copied}")
     print(f"  Initialized: {initialized}")
     print(f"  Dropped: {dropped}")
+
 
 
 def _format_var_table(var_names, per_var_losses, prior_wt=None, unc_wt=None, log_var=None, per_var_rmse_phy=None, indent=8):
@@ -935,22 +977,19 @@ class trainer:
                 schema_changed = True
                 if ismain():
                     _print_migration_report(report)
-        if self.conn.world_size == 1:
-            self.model.load_state_dict(state["model_state"])
-        else:
-            self.model.module.load_state_dict(state["model_state"])
+        # Load model and optimizer with strict=True.  Variable schema changes
+        # (add / remove / reclassify) are handled by remap_checkpoint /
+        # remap_role_aware_checkpoint above, which produce a state dict that
+        # already matches the new model's shapes.  Architecture changes
+        # (e.g. Conv2d -> Conv3d, different depths) will raise here —
+        # intentionally, because retraining is required.
+        model_to_load = self.model if self.conn.world_size == 1 else self.model.module
+        model_to_load.load_state_dict(state["model_state"])
         if not modelonly:
-            # Handle optimizer state dict that may have fewer parameters
-            # (e.g. checkpoints saved before adding learnable loss params)
-            saved_opt = state["optimizer_state"]
-            try:
-                self.optimizer.load_state_dict(saved_opt)
-            except (ValueError, RuntimeError) as e:
-                if ismain():
-                    print(
-                        "Warning: cannot restore optimizer state (%s). "
-                        "Optimizer starts fresh." % e
-                    )
+            # Optimizer state is always compatible after variable-only schema
+            # changes: the remap functions produce tensors with correct shapes,
+            # so the parameter count and order are unchanged.
+            self.optimizer.load_state_dict(state["optimizer_state"])
             
             self.current_epoch = state["epoch"]
         if "loss_params" in state and self.loss_params is not None:
