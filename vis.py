@@ -405,8 +405,8 @@ def plot_hydrographs(pred_ts, target_ts, dates, station_ids, savepath=None):
         ax = axs[r, c]
         nse = _nse(pred_ts[j], target_ts[j])
         kge = _kge(pred_ts[j], target_ts[j])
-        ax.plot(dates_plot, target_ts[j], color='tab:blue', linewidth=1.2, label='Observed')
-        ax.plot(dates_plot, pred_ts[j], color='tab:red', linewidth=1.0,
+        ax.plot(dates_plot, target_ts[j], color='tab:blue', linewidth=2.2, label='Observed')
+        ax.plot(dates_plot, pred_ts[j], color='tab:red', linewidth=1.8,
                 linestyle='--', alpha=0.85, label='Predicted')
         ax.set_ylim(bottom=0)  # discharge is non-negative
         # Panel label (a), (b), ... in top-left corner
@@ -467,21 +467,26 @@ def plot_severity_map(severity_list, dates=None, return_levels=None, titles=None
     )
     import string
     panel_labels = list(string.ascii_lowercase)
+    if return_levels is None:
+        detected_levels = []
+        for severity in severity_list:
+            values = severity.values
+            detected_levels.extend(values[~np.isnan(values) & (values != 0)].ravel().tolist())
+        return_levels = np.array(sorted(set(detected_levels)))
+    else:
+        return_levels = np.asarray(return_levels)
+
+    base_cmap = plt.cm.GnBu
+    cmap = mcolors.ListedColormap(
+        [base_cmap(x) for x in np.linspace(0.15, 0.95, len(return_levels))]
+    )
+    cmap.set_bad("#f7f7f7")
+    boundaries = np.concatenate(([0], return_levels))
+    norm = mcolors.BoundaryNorm(boundaries=boundaries, ncolors=cmap.N)
+
     for i in range(ndays):
         ax = axs[0, i]
         severity = severity_list[i]
-        if return_levels is None:
-            # Auto-detect unique severity levels from the data (ignoring zeros/NaNs)
-            return_levels = np.sort(
-                np.unique(
-                    severity.values[~np.isnan(severity.values) & (severity.values != 0)]
-                )
-            )
-        # Discrete colormap: one color per return-period level
-        n_levels = len(return_levels)
-        cmap = plt.get_cmap("YlGnBu", n_levels)
-        boundaries = np.append(return_levels, return_levels[-1] + 1)
-        norm = mcolors.BoundaryNorm(boundaries=boundaries, ncolors=cmap.N)
         # Mask zero/NaN pixels (no exceedance) so background shows through
         severity_masked = severity.where(~np.isnan(severity) & (severity != 0))
         sev_extent = [
@@ -490,6 +495,7 @@ def plot_severity_map(severity_list, dates=None, return_levels=None, titles=None
             float(severity.lat[-1]),
             float(severity.lat[0]),
         ]
+        ax.set_facecolor("#f7f7f7")
         im = ax.imshow(
             severity_masked.values,
             extent=sev_extent,
@@ -498,16 +504,19 @@ def plot_severity_map(severity_list, dates=None, return_levels=None, titles=None
             norm=norm,
             origin="upper",
             interpolation="nearest",
+            alpha=0.9,
             zorder=1,
         )
         # Draw geographic features on top of the raster so they remain visible
-        ax.add_feature(cfeature.LAND, facecolor="white", edgecolor="none", zorder=0)
-        ax.add_feature(cfeature.COASTLINE, linewidth=0.5, edgecolor="0.2", zorder=2)
-        ax.add_feature(cfeature.STATES, linewidth=0.2, edgecolor="0.4", zorder=3)
-        ax.add_feature(cfeature.RIVERS, linewidth=0.3, edgecolor="steelblue", zorder=4)
+        ax.add_feature(cfeature.LAND, facecolor="#f7f7f7", edgecolor="none", zorder=0)
+        ax.add_feature(cfeature.OCEAN, facecolor="#eef5fb", edgecolor="none", zorder=0)
+        ax.add_feature(cfeature.COASTLINE, linewidth=0.8, edgecolor="#333333", zorder=2)
+        ax.add_feature(cfeature.BORDERS, linewidth=0.6, edgecolor="#555555", zorder=2)
+        ax.add_feature(cfeature.STATES, linewidth=0.5, edgecolor="#444444", zorder=3)
+        ax.add_feature(cfeature.RIVERS, linewidth=0.4, edgecolor="#4a90d9", alpha=0.6, zorder=4)
         ax.set_extent(sev_extent, crs=ccrs.PlateCarree())
         # Panel title: use explicit titles if provided, otherwise fall back to dates
-        if titles is not None:
+        if titles is not None and i < len(titles):
             ax.set_title(titles[i], fontsize=14)
         elif dates is not None:
             if dates.ndim > 1:
@@ -527,7 +536,7 @@ def plot_severity_map(severity_list, dates=None, return_levels=None, titles=None
             pad=0.02,
             fraction=0.05,
         )
-        cbar.set_label("Flood severity (return period, years)")
+        cbar.set_label("Return period exceeded (years)")
         cbar.set_ticks(return_levels)
         cbar.set_ticklabels([str(r) for r in return_levels])
     if savepath:
