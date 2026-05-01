@@ -54,7 +54,12 @@ variables:
     role: static
     norm: log1p
 inputdir: /lcrc/project/generative_hydrology/hongzh/5km_small
-date_range: '202302-202304'
+file_label: '202302-202304'
+# Tiny dataset (3 months); sweep needs train+val only, no real test split.
+splits:
+  train_range: ['2023-02-01', '2023-04-15']
+  val_range:   ['2023-04-16', '2023-04-25']
+  test_range:  ['2023-04-26', '2023-04-30']
 outdir: sweep_workspace
 hot_start: true
 fine_tune: false

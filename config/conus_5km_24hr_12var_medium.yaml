@@ -53,7 +53,11 @@ variables:
     role: static
     norm: log1p
 inputdir: /lcrc/project/generative_hydrology/hongzh/conus_5km
-date_range: '2005-2024'
+file_label: '2005-2024'
+splits:
+  train_range: ['2005-01-01', '2022-12-31']
+  val_range:   ['2023-01-01', '2023-12-31']
+  test_range:  ['2024-01-01', '2024-12-31']
 #outdir: ./multivar_5km_24hr_dt1_lcrc_dec05
 # Optional: omit group to default to the final path component of outdir.
 outdir: conus_5km_24hr_dt1_lcrc_gated_mar18_medium

@@ -1,7 +1,62 @@
 import copy
 import os
 
+import numpy as np
 from ruamel.yaml import YAML
+
+
+def _parse_iso_date(s, field_name):
+    if isinstance(s, np.datetime64):
+        return s
+    try:
+        return np.datetime64(str(s))
+    except (ValueError, TypeError) as exc:
+        raise ValueError(
+            f"{field_name} must be an ISO date string (e.g. '2005-01-01'); got {s!r}"
+        ) from exc
+
+
+def parse_splits(config):
+    """Return ``{train_range, val_range, test_range}`` as ``(np.datetime64, np.datetime64)`` tuples.
+
+    Both endpoints are inclusive (matches WeatherBench convention). Raises
+    ``ValueError`` if any range is missing, malformed, or if train/val/test
+    overlap on the calendar.
+    """
+    splits = config.get("splits")
+    if splits is None:
+        raise ValueError(
+            "config['splits'] is required. Add a splits block with "
+            "train_range, val_range, test_range as ['YYYY-MM-DD', 'YYYY-MM-DD']."
+        )
+    parsed = {}
+    for field in ("train_range", "val_range", "test_range"):
+        if field not in splits:
+            raise ValueError(f"splits.{field} is required.")
+        rng = splits[field]
+        if not (hasattr(rng, "__len__") and len(rng) == 2):
+            raise ValueError(
+                f"splits.{field} must be a 2-element [start, end] list; got {rng!r}"
+            )
+        start = _parse_iso_date(rng[0], f"splits.{field}[0]")
+        end = _parse_iso_date(rng[1], f"splits.{field}[1]")
+        if end < start:
+            raise ValueError(
+                f"splits.{field}: end ({end}) is before start ({start})."
+            )
+        parsed[field] = (start, end)
+
+    # Disjointness: train < val < test on calendar.
+    tr, vl, te = parsed["train_range"], parsed["val_range"], parsed["test_range"]
+    if vl[0] <= tr[1]:
+        raise ValueError(
+            f"splits.val_range start ({vl[0]}) must be after train_range end ({tr[1]})."
+        )
+    if te[0] <= vl[1]:
+        raise ValueError(
+            f"splits.test_range start ({te[0]}) must be after val_range end ({vl[1]})."
+        )
+    return parsed
 
 
 def _deep_merge_dicts(base, override):
