@@ -38,11 +38,12 @@ SWEEP_ID=abc123 qsub scripts/run_lcrc_sweep.sh           # resume existing sweep
 
 ### Inference
 ```python
-from ruamel.yaml import YAML
+from config_utils import load_yaml_config, normalize_variable_config, validate_variable_config
 from inference import inference
-config = YAML().load(open('config/singlestep_5km_24hr_12var.yaml'))
-infer = inference(config, None, data_percentage_range=(90, 100))
-predictions, targets, indices = infer.predict()
+config = load_yaml_config('config/conus_5km_24hr_12var_small.yaml')
+config = validate_variable_config(normalize_variable_config(config))
+infer = inference(config, None)  # uses splits.test_range from the config
+infer.predict(output_path="inference_output.nc")
 ```
 
 ## Architecture Overview
@@ -95,7 +96,9 @@ Role-aware patch embedding keeps prognostic / forcing / static branches separate
 - Checkpoints saved atomically (write .tmp then rename) to prevent corruption
 
 ### Data Loading (dataloader.py)
-- DataLoaders default to `num_workers=2, prefetch_factor=1, persistent_workers=True`; `num_workers` and `persistent_workers` are configurable via `get_dataloaders()` parameters
+- Two builders, separate concerns: `get_train_val_dataloaders(...)` returns `(train_dl, val_dl)`; `get_test_dataloader(...)` returns a single loader. Train/val/test ranges come from `splits:` in the YAML — see config_utils.parse_splits.
+- DataLoaders default to `num_workers=2, prefetch_factor=1, persistent_workers=True`; both are configurable via the builder parameters
+- Inference fail-fast: `get_test_dataloader` requires `stats_path` to exist with a matching `variables` list; mismatch raises rather than silently recomputing on the test slice. Pass `stats_path=None` to opt into recompute (debug-only)
 - Main bottleneck is per-channel normalization in `_custom_normalize()` — runs in worker processes
 
 ### Normalization (dataloader.py)
@@ -160,6 +163,17 @@ variables:
 
 Derived fields: `in_variables`, `num_prognostic`, `num_forcing`, `num_static`, `custom_norm`, `out_variables`, `init_log_vars`, `prior_weights`.
 
+Splits (required, calendar-based, both endpoints inclusive — WeatherBench convention):
+
+```yaml
+splits:
+  train_range: ['2005-01-01', '2022-12-31']
+  val_range:   ['2023-01-01', '2023-12-31']
+  test_range:  ['2024-01-01', '2024-12-31']
+```
+
+Train/val must be disjoint and ordered (train < val < test on the calendar) — `config_utils.parse_splits` enforces this. Training loads `train_range ∪ val_range`; inference loads only `test_range`.
+
 Operational fields: `loss`, `uncertainty_loss`, `steps` (rollout length), `history_size`, `mmapdir` (local scratch for mmap copies), `hot_start` / `fine_tune`, `amp`.
 
 Model params nested under `parameters`: `model`, `patch_size`, `embed_dim`, `window_size`, `depths`, `gated_attn`, `use_fused_attn`, `use_checkpoint` (gradient checkpointing), LR schedule fields.
@@ -206,7 +220,7 @@ Model params nested under `parameters`: `model`, `patch_size`, `embed_dim`, `win
 
 ## Key Conventions
 
-- Data files: `{variable}_{step_interval_tag}_{date_range}.npy` with shape `(T, H, W)`
+- Data files: `{variable}_{step_interval_tag}_{file_label}.npy` with shape `(T, H, W)`
 - Masks: zero-padded regions outside CONUS are masked from loss
 - Denoising: predictions below half the nonzero minimum (in normalized space) are clamped to the normalized zero value
 - mlp_ratio: uniform `[4,4,4]` across stages converges faster than `[2,4,4]`; the memory savings from shrinking the first stage MLP are not worth the convergence cost

@@ -84,7 +84,7 @@ variables:
     role: static
     norm: std
 inputdir: /path/to/data
-date_range: '2005-2024'
+file_label: '2005-2024'
 batch_size: 6
 steps: 1
 history_size: 2
@@ -178,16 +178,16 @@ See `scripts/run_lcrc.sh` for a PBS job submission example.
 ### Inference
 
 ```python
-from ruamel.yaml import YAML
+from config_utils import load_yaml_config, normalize_variable_config, validate_variable_config
 from inference import inference
 
-config_path = './config/singlestep_5km_24hr_12var.yaml'
-with open(config_path) as f:
-    config = YAML().load(f)
+config = load_yaml_config('./config/conus_5km_24hr_12var_small.yaml')
+config = validate_variable_config(normalize_variable_config(config))
 config["batch_size"] = 1
 
-infer = inference(config, None, data_percentage_range=(90, 100))
-predictions, targets, indices = infer.predict()
+# Test slice comes from splits.test_range in the YAML config.
+infer = inference(config, None)
+infer.predict(output_path="inference_output.nc")
 ```
 
 See `notebooks/analysis.ipynb` and `notebooks/case_study.ipynb` for detailed examples.
