@@ -13,22 +13,23 @@ import os
 import wandb
 
 from lr_scheduler import build_scheduler
-from dataloader import get_dataloaders
+from dataloader import get_train_val_dataloaders
+from input_data import load_input_data
 from config_utils import (
     load_yaml_config,
     normalize_variable_config,
+    parse_splits,
     save_yaml_config,
     validate_variable_config,
 )
 
 import torch.distributed as dist
+from torch.utils.data.distributed import DistributedSampler
 from distributed import (
     DistributedSetup,
     ismain,
-    islocalmain,
     barrier,
     reduce_scalar,
-    all_reduce_scalar,
 )
 
 from torch.nn.modules.utils import consume_prefix_in_state_dict_if_present
@@ -84,16 +85,6 @@ def _parse_num_heads(config, num_stages):
 
 def _is_role_aware_enabled(config):
     return bool(config["parameters"].get("role_aware_patch_embed", False))
-
-
-def _cache_variables_match(path, variables, key="variables"):
-    if not os.path.exists(path):
-        return False
-    with np.load(path, allow_pickle=True) as cache:
-        if key not in cache.files:
-            return False
-        cached_variables = list(cache[key])
-    return cached_variables == list(variables)
 
 
 def _group_ranges(num_prognostic, num_forcing, total_variables):
@@ -466,9 +457,10 @@ def _format_var_table(var_names, per_var_losses, prior_wt=None, unc_wt=None, log
 
 
 class trainer:
-    def __init__(self, config, args, data_percentage_range=(0, 100), defaultgpu=0):
-        """
-        data_percentage_range: [0,100] corresponds to all the data; [0,50] the first half; [50, 100] the second half
+    def __init__(self, config, args, defaultgpu=0):
+        """Train slice = ``splits.train_range``; val slice = ``splits.val_range``.
+
+        Both ranges come from the YAML config (see ``config_utils.parse_splits``).
         """
         self.config = config
         self.args = args
@@ -478,100 +470,25 @@ class trainer:
         self.num_forcing = config.get("num_forcing", 0)
         self.num_prognostic = config.get("num_prognostic", len(config["in_variables"]) - self.num_forcing - self.num_static)
         self.out_variables = config["in_variables"][:self.num_prognostic]
-        load_variables = config["in_variables"]
-        num_dynamic = len(load_variables) - self.num_static
-        dynamic_variables = load_variables[:num_dynamic]
-        static_variables = load_variables[num_dynamic:]
-        fv = np.load(
-            f"{config['inputdir']}/{dynamic_variables[0]}_{config['step_interval_tag']}_{config['date_range']}.npy",
-            mmap_mode="r",
-        )
-        # read shape without loading the file
-        fvshape = list(fv.shape)
-        self.grid_size = (fvshape[-2], fvshape[-1])
-        start_idx, end_idx = [fvshape[0] * i // 100 for i in data_percentage_range]
-        fvshape[0] = end_idx - start_idx
-
         if ismain():
             os.makedirs(config["outdir"], exist_ok=True)
         self.config["checkpoint_path"] = config["outdir"]  # add a new entry
-        # Load static fields as 2D (H, W) arrays
-        static_fields = []
-        for var in static_variables:
-            sf = np.load(
-                f"{config['inputdir']}/{var}_{config['step_interval_tag']}_{config['date_range']}.npy",
-                mmap_mode="r",
-            )
-            # Support both old tiled (T, H, W) and new 2D (H, W) format
-            if sf.ndim == 3:
-                sf = sf[0]
-            static_fields.append(sf)
-        # Load dynamic variables
-        if "mmapdir" in config and config["mmapdir"]:
-            if ismain():
-                tr_start = timeit.default_timer()
-            # when using mmap, only one process from each node needs to write into the file
-            if islocalmain():
-                for var in dynamic_variables:
-                    src_file = f"{config['inputdir']}/{var}_{config['step_interval_tag']}_{config['date_range']}.npy"
-                    dst_file = f"{config['mmapdir']}/{var}_{config['step_interval_tag']}_{config['date_range']}.npy"
-                    if not os.path.exists(dst_file):
-                        shutil.copy(src_file, dst_file)
-                    else:
-                        src_size = os.path.getsize(src_file)
-                        dst_size = os.path.getsize(dst_file)
-                        if dst_size != src_size:
-                            shutil.copy(src_file, dst_file)
-            dummy = all_reduce_scalar(
-                0, self.device
-            )  # barrier() does not work as expected, using all_reduce as a workaround
-            barrier(self.device)
-            if ismain():
-                elapsed = timeit.default_timer() - tr_start
-                print(
-                    f"Prepraring memory-mapped data files takes {elapsed:.3f}s. This may be slow if the files do not exist in {config['mmapdir']}."
-                )
-            data_array = []
-            for var in dynamic_variables:
-                onevar = np.load(
-                    f"{config['mmapdir']}/{var}_{config['step_interval_tag']}_{config['date_range']}.npy",
-                    mmap_mode="r",
-                )
-                data_array.append(onevar[start_idx:end_idx])
-        else:
-            data_array = np.empty([num_dynamic, *fvshape], dtype=np.float32)
-            for k, var in enumerate(dynamic_variables):
-                fv = np.load(
-                    f"{config['inputdir']}/{var}_{config['step_interval_tag']}_{config['date_range']}.npy"
-                )
-                fv = fv[start_idx:end_idx]
-                data_array[k, :] = fv[:]
-        # set up mask on every process
-        if ismain():
-            tr_start = timeit.default_timer()
-        masks_path = f"{config['inputdir']}/masks.npz"
-        if os.path.exists(masks_path) and not _cache_variables_match(masks_path, load_variables):
-            os.remove(masks_path)
-        legacy_masks_path = f"{config['inputdir']}/masks.npy"
-        if os.path.exists(legacy_masks_path) and not os.path.exists(masks_path):
-            os.remove(legacy_masks_path)
-        if os.path.exists(masks_path):
-            with np.load(masks_path, allow_pickle=True) as masks_data:
-                masks = masks_data["masks"]
-        else:
-            masks = np.empty([len(load_variables), fvshape[-2], fvshape[-1]], dtype=bool)
-            for k in range(num_dynamic):
-                masks[k] = np.all(data_array[k][:] == 0, axis=0)
-            for k, sf in enumerate(static_fields):
-                masks[num_dynamic + k] = (sf == 0)
-            masks = np.invert(masks)
-            if ismain():
-                np.savez(masks_path, variables=np.array(load_variables, dtype=object), masks=masks)
-        self.masks = torch.from_numpy(masks).to(device=self.device)
+
+        splits = parse_splits(config)
+        self.train_range = splits["train_range"]
+        self.val_range = splits["val_range"]
+        # Load the union of train + val so the bundle covers both slices.
+        bundle = load_input_data(
+            config,
+            date_range=(self.train_range[0], self.val_range[1]),
+            device=self.device,
+        )
+        load_variables = bundle.variables
+        data_array = bundle.data_array
+        static_fields = bundle.static_fields
+        self.grid_size = bundle.grid_size
+        self.masks = torch.from_numpy(bundle.masks).to(device=self.device)
         self._masks_prognostic = self.masks[:self.num_prognostic]
-        if ismain():
-            elapsed = timeit.default_timer() - tr_start
-            print(f"Computing physical masks takes {elapsed:.3f}s.")
 
         # set up normalization method for each variable
         custom_norm = config.get("custom_norm") or []
@@ -589,7 +506,7 @@ class trainer:
         if not self.config["hot_start"] and self.config["fine_tune"]:
             if os.path.samefile(self.config["pretraindir"], self.config["outdir"]):
                 raise FileExistsError(
-                    f"Pretraindir is the same with outdir: {filepath}"
+                    f"Pretraindir is the same with outdir: {self.config['pretraindir']}"
                 )
             if not self.checkpoint_exists(
                 load_best=False, filepath=self.config["pretraindir"]
@@ -598,12 +515,7 @@ class trainer:
                 if ismain():
                     print(f"Fine-tuning disabled: checkpoint not found.")
 
-        (
-            self.train_dataloader,
-            self.val_dataloader,
-            self.train_sampler,
-            self.val_sampler,
-        ) = get_dataloaders(
+        self.train_dataloader, self.val_dataloader = get_train_val_dataloaders(
             config["batch_size"],
             data_array,
             variables=load_variables,
@@ -615,7 +527,9 @@ class trainer:
             device=self.conn.device,
             steps=config["steps"],
             dt=1,  # 3 corresponds to 6hr interval for 2-hourly data; 1 corresponds to 24hr interval for daily data
-            split=(0.9, 0.1),
+            train_range=self.train_range,
+            val_range=self.val_range,
+            dates=bundle.dates,
             history_size=self.history_size,
             masks=self.masks.to("cpu"),
             stats_path=f"{config['inputdir']}/normalization_stats.npz",  # save stats to file so that they can be reused in following runs
@@ -852,9 +766,15 @@ class trainer:
         # training loop
         for epoch in range(self.current_epoch, self.config["parameters"]["epochs"]):
             if self.conn.isdistributed:
-                self.train_sampler.set_epoch(epoch)
-                if not self.config["no_validation"]:
-                    self.val_sampler.set_epoch(epoch)
+                # Sampler is DistributedSampler only in distributed mode; the
+                # isinstance check guards against single-GPU runs where it is None
+                # or a plain RandomSampler with no set_epoch.
+                if isinstance(self.train_dataloader.sampler, DistributedSampler):
+                    self.train_dataloader.sampler.set_epoch(epoch)
+                if not self.config["no_validation"] and isinstance(
+                    self.val_dataloader.sampler, DistributedSampler
+                ):
+                    self.val_dataloader.sampler.set_epoch(epoch)
             tr_time, tr_logs = self.train_one_epoch(epoch)
             if not self.config["no_validation"]:
                 val_time, val_logs = self.validate_one_epoch(epoch)
@@ -1271,6 +1191,16 @@ if __name__ == "__main__":
         tr = trainer(config, args)
         tr.train()
     else:
-        tr = trainer(
-            config, args, data_percentage_range=(0, 1)
-        )  # use a small subset for memory profiling
+        # Memory profiling only needs enough samples to run a single epoch.
+        def _iso(d):
+            return str(np.datetime64(d, "D"))
+        tr_start = config["splits"]["train_range"][0]
+        train_end = _iso(np.datetime64(str(tr_start)) + np.timedelta64(60, "D"))
+        val_start = _iso(np.datetime64(train_end) + np.timedelta64(1, "D"))
+        val_end = _iso(np.datetime64(val_start) + np.timedelta64(6, "D"))
+        test_start = _iso(np.datetime64(val_end) + np.timedelta64(1, "D"))
+        test_end = _iso(np.datetime64(test_start) + np.timedelta64(6, "D"))
+        config["splits"]["train_range"] = [_iso(tr_start), train_end]
+        config["splits"]["val_range"] = [val_start, val_end]
+        config["splits"]["test_range"] = [test_start, test_end]
+        tr = trainer(config, args)

@@ -2,16 +2,15 @@ import torch
 import torch.nn as nn
 import timeit
 import numpy as np
-import shutil
 import argparse
 import os
-from distributed import DistributedSetup, ismain, islocalmain, barrier, all_reduce_scalar, all_gather_varlen
+from distributed import DistributedSetup, ismain, all_gather_varlen
 import xarray as xr
-from config_utils import load_yaml_config, normalize_variable_config, validate_variable_config
+from config_utils import load_yaml_config, normalize_variable_config, parse_splits, validate_variable_config
 
-# from dataloader import get_dataloaders
 # from swin_transformer_v2 import SwinTransformerV2
-from dataloader import get_dataloaders
+from dataloader import get_test_dataloader
+from input_data import load_input_data
 from models.swin_transformer_v2 import SwinTransformerV2
 from loss import build_loss
 
@@ -20,10 +19,7 @@ from train import trainer
 
 
 class inference(trainer):
-    def __init__(self, config, args, data_percentage_range=(90, 100)):
-        """
-        data_percentage_range: [0,100] corresponds to all the data; [0,50] the first half; [50, 100] the second half
-        """
+    def __init__(self, config, args):
         self.config = config
         self.args = args
         self.conn = DistributedSetup()
@@ -32,85 +28,18 @@ class inference(trainer):
         self.num_forcing = config.get("num_forcing", 0)
         self.num_prognostic = config.get("num_prognostic", len(config["in_variables"]) - self.num_forcing - self.num_static)
         self.out_variables = config["in_variables"][:self.num_prognostic]
-        load_variables = config["in_variables"]
-        num_dynamic = len(load_variables) - self.num_static
-        dynamic_variables = load_variables[:num_dynamic]
-        static_variables = load_variables[num_dynamic:]
-        # load the data array from npy files
-        fv = np.load(
-            f"{config['inputdir']}/{dynamic_variables[0]}_{config['step_interval_tag']}_{config['date_range']}.npy",
-            mmap_mode="r",
+        splits = parse_splits(config)
+        self.test_range = splits["test_range"]
+        bundle = load_input_data(
+            config, date_range=self.test_range, device=self.device
         )
-        # read shape without loading the file
-        fvshape = list(fv.shape)
-        self.grid_size = (fvshape[-2], fvshape[-1])
-        start_idx, end_idx = [fvshape[0] * i // 100 for i in data_percentage_range]
-        fvshape[0] = end_idx - start_idx
-        # Load static fields as 2D (H, W) arrays
-        static_fields = []
-        for var in static_variables:
-            sf = np.load(
-                f"{config['inputdir']}/{var}_{config['step_interval_tag']}_{config['date_range']}.npy",
-                mmap_mode="r",
-            )
-            # Support both old tiled (T, H, W) and new 2D (H, W) format
-            if sf.ndim == 3:
-                sf = sf[0]
-            static_fields.append(sf)
-        # Load dynamic variables
-        if "mmapdir" in config and os.path.isdir(config["mmapdir"]):
-            # when using mmap, only one process from each node needs to write into the file
-            if islocalmain():
-                for var in dynamic_variables:
-                    src_file = f"{config['inputdir']}/{var}_{config['step_interval_tag']}_{config['date_range']}.npy"
-                    dst_file = f"{config['mmapdir']}/{var}_{config['step_interval_tag']}_{config['date_range']}.npy"
-                    if not os.path.exists(dst_file):
-                        shutil.copy(src_file, dst_file)
-                    else:
-                        src_size = os.path.getsize(src_file)
-                        dst_size = os.path.getsize(dst_file)
-                        if dst_size != src_size:
-                            shutil.copy(src_file, dst_file)
-            dummy = all_reduce_scalar(
-                0, self.device
-            )  # barrier() does not work as expected, using all_reduce as a workaround
-            barrier(self.device)
-            data_array = []
-            for var in dynamic_variables:
-                onevar = np.load(
-                    f"{config['mmapdir']}/{var}_{config['step_interval_tag']}_{config['date_range']}.npy",
-                    mmap_mode="r",
-                )
-                data_array.append(onevar[start_idx:end_idx])
-        else:
-            data_array = np.empty([num_dynamic, *fvshape], dtype=np.float32)
-            for k, var in enumerate(dynamic_variables):
-                fv = np.load(
-                    f"{config['inputdir']}/{var}_{config['step_interval_tag']}_{config['date_range']}.npy",
-                    mmap_mode="r",
-                )
-                fv = fv[start_idx:end_idx]
-                data_array[k, :] = fv[:]
-                print("done loading", dynamic_variables[k])
-        # set up mask on every process
-        masks = np.empty([len(load_variables), fvshape[-2], fvshape[-1]], dtype=bool)
-        for k in range(num_dynamic):
-            masks[k] = np.all(data_array[k][:] == 0, axis=0)
-        for k, sf in enumerate(static_fields):
-            masks[num_dynamic + k] = (sf == 0)
-        masks = np.invert(masks)
-        self.masks = torch.from_numpy(masks).to(device=self.device)
-        # add meta data
-        date = np.load(
-            f"{config['inputdir']}/date_{config['step_interval_tag']}_{config['date_range']}.npy"
-        )
-        date = date[start_idx:end_idx]
-        self.lat = np.load(
-            f"{config['inputdir']}/lat_{config['step_interval_tag']}_{config['date_range']}.npy"
-        )
-        self.lon = np.load(
-            f"{config['inputdir']}/lon_{config['step_interval_tag']}_{config['date_range']}.npy"
-        )
+        data_array = bundle.data_array
+        static_fields = bundle.static_fields
+        self.grid_size = bundle.grid_size
+        self.masks = torch.from_numpy(bundle.masks).to(device=self.device)
+        date = bundle.dates
+        self.lat = bundle.lat
+        self.lon = bundle.lon
         print(
             "finished loading data from ",
             date[0].astype("datetime64[h]"),
@@ -120,7 +49,7 @@ class inference(trainer):
         # set up normalization method for each variable
         custom_norm = config.get("custom_norm") or []
         self.history_size = config.get("history_size", 2)
-        self.test_dataloader, _, _, _ = get_dataloaders(
+        self.test_dataloader = get_test_dataloader(
             config["batch_size"],
             data_array,
             num_prognostic=self.num_prognostic,
@@ -128,7 +57,6 @@ class inference(trainer):
             static_fields=static_fields if self.num_static > 0 else None,
             custom_norm=custom_norm,
             device=self.device,
-            split=(1, 0),  # put all loaded data into the test loader
             history_size=self.history_size,
             masks=self.masks.to("cpu"),
             steps=config["steps"],
@@ -136,7 +64,8 @@ class inference(trainer):
                 "inference_dt"
             ],  # 3 corresponds to 6hr interval for 2-hourly data; 1 corresponds to 24hr interval for daily data
             dates=date,
-            stats_path=f"{config['inputdir']}/normalization_stats.npz",  # load stats saved during training
+            stats_path=f"{config['inputdir']}/normalization_stats.npz",
+            variables=bundle.variables,
             num_workers=0,
         )
         print(
@@ -168,9 +97,7 @@ class inference(trainer):
         print("finished loading checkpoint")
         self.model.eval()
 
-    def predict(self):
-        pred_time = 0
-        pred_loss = []
+    def predict(self, output_path=None):
         idx_list = []
         pred_list = []
         target_list = []
@@ -195,9 +122,10 @@ class inference(trainer):
                     input[:, -1, :self.num_prognostic] = output[:, 0]
                     if self.num_forcing > 0:
                         input[:, -1, self.num_prognostic:self.num_prognostic + self.num_forcing] = target[:, j, self.num_prognostic:]
-                pred_list.append(output[:, -1, 0, :, :])  # get only the last one
-                target_list.append(target[:, -1, 0, :, :])
-                idx_list.append(index[:, -1])  # get only the last one
+                # keep all prognostic variables at the final rollout step
+                pred_list.append(output[:, -1, :, :, :])
+                target_list.append(target[:, -1, :self.num_prognostic, :, :])
+                idx_list.append(index[:, -1])
             pred_end = timeit.default_timer()
             idx = torch.cat(idx_list, dim=0)
             pred = torch.cat(pred_list, dim=0)
@@ -211,34 +139,27 @@ class inference(trainer):
                 target = torch.cat(target_all)
             if ismain():
                 idx_sorted, order = torch.sort(idx)
-                pred_sorted = pred[order]
-                target_sorted = target[order]
+                pred_sorted = pred[order].cpu().numpy()
+                target_sorted = target[order].cpu().numpy()
                 dates = self.test_dataloader.dataset.dates[idx_sorted]
                 print("Time elapsed: %8.3f sec" % (pred_end - pred_start))
-                lon = np.arange(-125, -67.4, 0.1)
-                lat = np.arange(50, 24.4, -0.1)
-                data_array = xr.DataArray(
-                    pred_sorted.cpu().numpy(),
-                    dims=("TIME", "LAT", "LON"),
-                    coords={
-                        "TIME": dates,
-                        "LAT": lat,
-                        "LON": lon,
-                    },
-                    name="river_discharge",
+                data_vars = {}
+                for k, name in enumerate(self.out_variables):
+                    data_vars[f"{name}_pred"] = (("TIME", "LAT", "LON"), pred_sorted[:, k])
+                    data_vars[f"{name}_target"] = (("TIME", "LAT", "LON"), target_sorted[:, k])
+                ds = xr.Dataset(
+                    data_vars=data_vars,
+                    coords={"TIME": dates, "LAT": self.lat, "LON": self.lon},
                 )
-                data_array.to_netcdf("river_discharge_pred.nc")
-                data_array = xr.DataArray(
-                    target_sorted.cpu().numpy(),
-                    dims=("TIME", "LAT", "LON"),
-                    coords={
-                        "TIME": dates,
-                        "LAT": lat,
-                        "LON": lon,
-                    },
-                    name="river_discharge",
-                )
-                data_array.to_netcdf("river_discharge_target.nc")
+                encoding = {
+                    var: {"zlib": True, "complevel": 4, "_FillValue": np.nan}
+                    for var in ds.data_vars
+                }
+                if output_path is None:
+                    output_path = os.path.join(self.config.get("outdir", "."), "inference_output.nc")
+                os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+                ds.to_netcdf(output_path, encoding=encoding)
+                print(f"saved inference output to {output_path}")
 
 
 if __name__ == "__main__":
