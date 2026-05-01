@@ -51,7 +51,7 @@ infer.predict(output_path="inference_output.nc")
 ### Data Flow
 ```
 Input numpy files (per-variable, T x H x W)
-  -> dataloader.py: MultiERA5Dataset with per-variable normalization (std/minmax/log1p/na)
+  -> dataloader.py: GriddedDataset with per-variable normalization (std/minmax/log1p/na)
   -> train.py: trainer class orchestrates training loop
   -> models/swin_transformer_v2.py or swin_transformer_rope.py: U-Net encoder-decoder
   -> loss.py: per-variable loss with optional learned uncertainty weighting

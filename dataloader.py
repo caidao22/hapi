@@ -67,16 +67,18 @@ def _require_valid_stats_cache(stats_path, expect_variables):
 
 
 def _normalize_data_array(data_array):
-    """Return ``(data_array, num_dynamic)`` with single-array form transposed to ``(T, C, ...)``.
+    """Return ``(data_array, num_dynamic)`` as a list of per-channel ``(T, ...)`` arrays.
 
-    ``num_dynamic`` is read from the *original* channel axis so the count is
-    independent of the axis swap that follows — callers never have to worry
-    about call ordering relative to the transpose.
+    Single ``(C, T, H, W)`` arrays are split into per-channel views so
+    ``GriddedDataset`` always sees the list form. The previous implementation
+    materialized a transposed ``(T, C, H, W)`` contiguous copy via
+    ``np.ascontiguousarray(np.swapaxes(...))``, which doubled peak RAM — a
+    hard limit for large no-mmap callers.
     """
     if isinstance(data_array, (list, tuple)):
         return data_array, len(data_array)
     num_dynamic = data_array.shape[0]
-    return np.ascontiguousarray(np.swapaxes(data_array, 0, 1)), num_dynamic
+    return [data_array[c] for c in range(num_dynamic)], num_dynamic
 
 
 def _prepare_inputs(data_array, num_prognostic, num_forcing, static_fields, custom_norm):
@@ -92,10 +94,8 @@ def _prepare_inputs(data_array, num_prognostic, num_forcing, static_fields, cust
 
 
 def _slice_data_array(data_array, start, end):
-    """Slice along the time axis (axis 0 in both single-array and list-of-arrays form)."""
-    if isinstance(data_array, (list, tuple)):
-        return [da[start:end] for da in data_array]
-    return data_array[start:end]
+    """Slice each per-variable ``(T, ...)`` array along the time axis."""
+    return [da[start:end] for da in data_array]
 
 
 def _build_dataset(
@@ -112,11 +112,10 @@ def _build_dataset(
     history_size,
     future_size,
 ):
-    """Build a single ``ERA5Dataset`` / ``MultiERA5Dataset`` over the time slice ``[start, end)``."""
+    """Build a single ``GriddedDataset`` over the time slice ``[start, end)``."""
     sliced = _slice_data_array(data_array, start, end)
     sliced_dates = dates[start:end] if dates is not None else None
-    cls = MultiERA5Dataset if isinstance(data_array, (list, tuple)) else ERA5Dataset
-    return cls(
+    return GriddedDataset(
         sliced,
         torch.get_default_dtype(),
         num_prognostic=num_prognostic,
@@ -212,7 +211,7 @@ def _attach_stats(
 
     # Centers/scales default to (mean, std). For "minmax" we override to
     # (min, max-min); for "na" we use (0, 1) so normalization is a no-op.
-    # "log1p" is not handled here — ERA5Dataset._custom_normalize applies
+    # "log1p" is not handled here — GriddedDataset._custom_normalize applies
     # torch.log1p directly and ignores centers/scales for that channel.
     centers = means.clone()
     scales = stds.clone()
@@ -479,10 +478,21 @@ def compute_dataloader_stats(
     return means, stds, mins, maxs, nzmins
 
 
-class ERA5Dataset(Dataset):
+class GriddedDataset(Dataset):
+    """Dataset over a list of per-variable ``(T, H, W)`` arrays.
+
+    Each sample is ``(input_window, target_window, target_indices)``:
+      - ``input_window``: ``(history_size, num_dynamic + num_static, H, W)``
+      - ``target_window``: ``(future_size, num_prognostic + num_forcing, H, W)``
+      - ``target_indices``: ``(future_size,)`` long tensor of time indices
+
+    Static fields are pre-normalized once in ``set_centers_scales`` and
+    appended to every input window.
+    """
+
     def __init__(
         self,
-        data_array,
+        data_array,  # list of per-variable arrays of shape (T, H, W)
         data_dtype,
         num_prognostic,  # first N channels are prediction targets
         num_forcing=0,  # next M channels are forcing (not predicted, ground-truth at each step)
@@ -496,6 +506,9 @@ class ERA5Dataset(Dataset):
         dates=None,
     ):
         super().__init__()
+        assert isinstance(
+            data_array, (list, tuple)
+        ), "data_array must be a list of per-variable (T, ...) arrays."
         self.data_array = data_array
         self.data_dtype = data_dtype
         self.dt = dt
@@ -503,7 +516,7 @@ class ERA5Dataset(Dataset):
         self.num_forcing = num_forcing
         if custom_norm is None:
             custom_norm = []
-        num_dynamic = data_array.shape[1] if not isinstance(data_array, (list, tuple)) else len(data_array)
+        num_dynamic = len(data_array)
         num_static = len(static_fields) if static_fields else 0
         num_total = num_dynamic + num_static
         if custom_norm:
@@ -520,7 +533,6 @@ class ERA5Dataset(Dataset):
         self.history_size = history_size
         self.normalize = normalize
         self.dates = dates
-        # Pre-convert static fields to a single tensor (C_static, ...)
         if static_fields is not None and len(static_fields) > 0:
             self.static_tensor = torch.stack(
                 [torch.from_numpy(np.array(sf, copy=True)).to(data_dtype) for sf in static_fields]
@@ -528,34 +540,39 @@ class ERA5Dataset(Dataset):
         else:
             self.static_tensor = None
         self._num_dynamic = num_dynamic
-        # Channel index ranges for normalization
         self._dynamic_channels = slice(0, num_dynamic)
         self._prognostic_channels = slice(0, num_prognostic)
         self._target_channels = slice(0, num_prognostic + num_forcing)
-        # Pre-normalized static tensor (set when set_centers_scales is called)
-        self._static_normalized = None   
+        self._static_normalized = None
 
     def __len__(self):
         return (
-            self.data_array.shape[0]
+            self.data_array[0].shape[0]
             - (self.future_size + self.history_size - 1) * self.dt
         )
 
     def __getitem__(self, index):
-        input_field = torch.from_numpy(
-            self.data_array[
-                index : index + self.dt * self.history_size : self.dt
-            ].copy()
-        ).to(self.data_dtype)  # (T, C_dynamic, ...)
-        target_field = torch.from_numpy(
-            self.data_array[
-                index + self.dt * self.history_size :
-                index + self.dt * (self.history_size + self.future_size) : self.dt,
-                :self.num_prognostic + self.num_forcing,
-            ].copy()
-        ).to(self.data_dtype)  # (T, num_prognostic + num_forcing, ...)
+        # Pre-allocate (T, C_dynamic, ...) and fill per-channel — avoids
+        # building a list + torch.stack (which allocates twice).
+        sl0 = self.data_array[0][index : index + self.dt * self.history_size : self.dt]
+        input_field = torch.empty(sl0.shape[0], len(self.data_array), *sl0.shape[1:], dtype=self.data_dtype)
+        input_field[:, 0] = torch.from_numpy(sl0.copy())
+        for ic in range(1, len(self.data_array)):
+            input_field[:, ic] = torch.from_numpy(
+                self.data_array[ic][index : index + self.dt * self.history_size : self.dt].copy()
+            )
+        # Target: first num_prognostic (predicted) + num_forcing (ground-truth) channels.
+        tgt_start = index + self.dt * self.history_size
+        tgt_end = index + self.dt * (self.history_size + self.future_size)
+        num_target_chans = self.num_prognostic + self.num_forcing
+        sl0 = self.data_array[0][tgt_start : tgt_end : self.dt]
+        target_field = torch.empty(sl0.shape[0], num_target_chans, *sl0.shape[1:], dtype=self.data_dtype)
+        target_field[:, 0] = torch.from_numpy(sl0.copy())
+        for oc in range(1, num_target_chans):
+            target_field[:, oc] = torch.from_numpy(
+                self.data_array[oc][tgt_start : tgt_end : self.dt].copy()
+            )
         input_field, target_field = self._postprocess(input_field, target_field)
-        # indices as a tensor
         target_idx = torch.arange(
             index + self.dt * self.history_size,
             index + self.dt * (self.history_size + self.future_size),
@@ -680,74 +697,3 @@ class ERA5Dataset(Dataset):
         return tuple(torch.stack(c) for c in components)
 
 
-class MultiERA5Dataset(ERA5Dataset):
-    def __init__(
-        self,
-        data_array,  # list of arrays (T, ...) for dynamic variables
-        data_dtype,
-        num_prognostic,
-        num_forcing=0,
-        static_fields=None,
-        custom_norm=None,
-        data_freq=1,
-        dt=1,
-        history_size=2,
-        future_size=1,
-        normalize=False,
-        dates=None,
-    ):
-        assert isinstance(
-            data_array, (list, tuple)
-        ), "data_array must be a list of arrays with shape (T, ...)."
-        super().__init__(
-            data_array,
-            data_dtype,
-            num_prognostic,
-            num_forcing,
-            static_fields,
-            custom_norm,
-            data_freq,
-            dt,
-            history_size,
-            future_size,
-            normalize,
-            dates,
-        )
-
-    def __len__(self):
-        return (
-            self.data_array[0].shape[0]
-            - (self.future_size + self.history_size - 1) * self.dt
-        )
-
-    def __getitem__(self, index):
-        # Dynamic input: pre-allocate (T, C_dynamic, ...) and fill per-channel
-        # to avoid building a list + torch.stack (which allocates twice).
-        # self.data_array is a list of (T, ...) arrays, one per variable.
-        sl0 = self.data_array[0][index : index + self.dt * self.history_size : self.dt]
-        input_field = torch.empty(sl0.shape[0], len(self.data_array), *sl0.shape[1:], dtype=self.data_dtype)
-        input_field[:, 0] = torch.from_numpy(sl0.copy())
-        for ic in range(1, len(self.data_array)):
-            input_field[:, ic] = torch.from_numpy(
-                self.data_array[ic][index : index + self.dt * self.history_size : self.dt].copy()
-            )
-        # Target: first num_prognostic channels (prediction targets) + num_forcing channels (ground-truth forcing)
-        tgt_start = index + self.dt * self.history_size
-        tgt_end = index + self.dt * (self.history_size + self.future_size)
-        num_target_chans = self.num_prognostic + self.num_forcing
-        sl0 = self.data_array[0][tgt_start : tgt_end : self.dt]
-        target_field = torch.empty(sl0.shape[0], num_target_chans, *sl0.shape[1:], dtype=self.data_dtype)
-        target_field[:, 0] = torch.from_numpy(sl0.copy())
-        for oc in range(1, num_target_chans):
-            target_field[:, oc] = torch.from_numpy(
-                self.data_array[oc][tgt_start : tgt_end : self.dt].copy()
-            )
-        input_field, target_field = self._postprocess(input_field, target_field)
-        # indices as a tensor
-        target_idx = torch.arange(
-            index + self.dt * self.history_size,
-            index + self.dt * (self.history_size + self.future_size),
-            self.dt,
-            dtype=torch.long,
-        )
-        return input_field, target_field, target_idx
