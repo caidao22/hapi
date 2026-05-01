@@ -1,5 +1,18 @@
 """Dataloaders for ERA5-like gridded data.
 
+Two builders, separate concerns:
+
+- :func:`get_train_val_dataloaders` slices a single :class:`InputBundle` (or
+  raw arrays) into calendar-disjoint train and val DataLoaders, and computes
+  per-variable normalization stats once over the train slice. Stats are
+  cached at ``stats_path`` keyed on the variable list.
+
+- :func:`get_test_dataloader` builds a single test/predict DataLoader. It is
+  **fail-fast on the stats cache**: when ``stats_path`` is set, the cache
+  must already exist with a matching ``variables`` list, or the call raises.
+  Pass ``stats_path=None`` to opt into recompute on the test slice (debug
+  only — those stats are out-of-distribution relative to training).
+
 Throughout this module, ``...`` in shape annotations denotes one or more
 spatial dimensions, e.g. ``(H, W)`` for 2-D grids or ``(H, W, D)`` for 3-D.
 """
@@ -23,15 +36,233 @@ def _stats_cache_matches(stats_path, variables):
     return cached_variables == list(variables)
 
 
-def get_dataloaders(
+def _require_valid_stats_cache(stats_path, expect_variables):
+    """Inference precondition: stats file exists with a matching variables list.
+
+    Raises ``FileNotFoundError`` if the file is missing and ``ValueError`` if
+    the cached variables don't match. Inference must not silently recompute on
+    the test slice — that produces normalization stats from out-of-distribution
+    data and overwrites the training cache.
+    """
+    if not os.path.exists(stats_path):
+        raise FileNotFoundError(
+            f"Stats cache {stats_path} is required for inference. "
+            "Re-run training to regenerate, or pass stats_path=None to "
+            "recompute on the test slice."
+        )
+    with np.load(stats_path, allow_pickle=True) as cache:
+        if "variables" not in cache.files:
+            raise ValueError(
+                f"Stats cache {stats_path} has no 'variables' field; "
+                "delete it and re-run training to regenerate."
+            )
+        cached = list(cache["variables"])
+    if cached != list(expect_variables):
+        raise ValueError(
+            f"Stats cache variables mismatch in {stats_path}.\n"
+            f"  expected: {list(expect_variables)}\n"
+            f"  cached:   {cached}\n"
+            "Re-run training with the current variable schema to regenerate."
+        )
+
+
+def _normalize_data_array(data_array):
+    """Return ``(data_array, num_dynamic)`` with single-array form transposed to ``(T, C, ...)``.
+
+    ``num_dynamic`` is read from the *original* channel axis so the count is
+    independent of the axis swap that follows — callers never have to worry
+    about call ordering relative to the transpose.
+    """
+    if isinstance(data_array, (list, tuple)):
+        return data_array, len(data_array)
+    num_dynamic = data_array.shape[0]
+    return np.ascontiguousarray(np.swapaxes(data_array, 0, 1)), num_dynamic
+
+
+def _prepare_inputs(data_array, num_prognostic, num_forcing, static_fields, custom_norm):
+    """Shared prologue for both builders: transpose, count channels, validate, default custom_norm."""
+    custom_norm = custom_norm or []
+    data_array, num_dynamic = _normalize_data_array(data_array)
+    assert num_dynamic == num_prognostic + num_forcing, (
+        f"data_array has {num_dynamic} dynamic channels but config says "
+        f"num_prognostic + num_forcing = {num_prognostic + num_forcing}"
+    )
+    num_total = num_dynamic + (len(static_fields) if static_fields else 0)
+    return data_array, num_total, custom_norm
+
+
+def _slice_data_array(data_array, start, end):
+    """Slice along the time axis (axis 0 in both single-array and list-of-arrays form)."""
+    if isinstance(data_array, (list, tuple)):
+        return [da[start:end] for da in data_array]
+    return data_array[start:end]
+
+
+def _build_dataset(
+    data_array,
+    start,
+    end,
+    *,
+    dates,
+    num_prognostic,
+    num_forcing,
+    static_fields,
+    custom_norm,
+    dt,
+    history_size,
+    future_size,
+):
+    """Build a single ``ERA5Dataset`` / ``MultiERA5Dataset`` over the time slice ``[start, end)``."""
+    sliced = _slice_data_array(data_array, start, end)
+    sliced_dates = dates[start:end] if dates is not None else None
+    cls = MultiERA5Dataset if isinstance(data_array, (list, tuple)) else ERA5Dataset
+    return cls(
+        sliced,
+        torch.get_default_dtype(),
+        num_prognostic=num_prognostic,
+        num_forcing=num_forcing,
+        static_fields=static_fields,
+        custom_norm=custom_norm,
+        dt=dt,
+        history_size=history_size,
+        future_size=future_size,
+        dates=sliced_dates,
+    )
+
+
+def _wrap(
+    dataset,
+    *,
     batch_size,
-    data_array,  # (C, T, ...) or list of (T, ...) for dynamic variables
-    num_prognostic,  # first N dynamic variables are prediction targets
-    num_forcing=0,  # next M dynamic variables are forcing (not predicted, ground-truth at each step)
-    static_fields=None,  # list of spatial arrays for static variables
-    custom_norm=None,  # normalization identifiers for all channels (dynamic + static)
+    shuffle,
+    distributed,
+    num_workers,
+    persistent_workers,
+):
+    """Wrap a dataset in a DataLoader (with ``DistributedSampler`` if distributed)."""
+    if distributed:
+        sampler = DistributedSampler(dataset, shuffle=shuffle)
+        dl_shuffle = False
+    else:
+        sampler = None
+        dl_shuffle = shuffle
+    return DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=dl_shuffle,
+        sampler=sampler,
+        pin_memory=torch.cuda.is_available(),
+        num_workers=num_workers,
+        prefetch_factor=1 if num_workers > 0 else None,
+        persistent_workers=persistent_workers and num_workers > 0,
+    )
+
+
+def _attach_stats(
+    datasets,
+    *,
+    variables,
+    stats_dataloader,
+    num_total,
+    custom_norm,
+    stats_path,
+    distributed,
+    device,
+    masks,
+):
+    """Compute or load normalization stats and apply them to every dataset in ``datasets``.
+
+    ``variables`` is the cache key — written into the stats file on cache miss
+    and matched against on cache hit. ``stats_dataloader`` is iterated only on
+    cache miss. Callers that must not silently recompute (inference) should
+    validate the cache up-front via ``_require_valid_stats_cache``.
+    """
+    datasets = tuple(datasets)
+    if stats_path is not None and _stats_cache_matches(stats_path, variables):
+        with np.load(stats_path) as stats:
+            means = torch.from_numpy(stats["means"])
+            stds = torch.from_numpy(stats["stds"])
+            mins = torch.from_numpy(stats["mins"])
+            maxs = torch.from_numpy(stats["maxs"])
+            nzmins = torch.from_numpy(stats["nzmins"])
+    else:
+        means, stds, mins, maxs, nzmins = compute_dataloader_stats(
+            stats_dataloader,
+            num_total,
+            distributed=distributed,
+            device=device,
+            masks=masks,
+        )
+        if ismain() and stats_path is not None:
+            if not variables:
+                raise ValueError(
+                    f"Refusing to write stats cache to {stats_path} with an "
+                    "empty variables list — the cache key would be unusable. "
+                    "Pass variables= when building the dataloader."
+                )
+            np.savez(
+                stats_path,
+                variables=np.array(variables, dtype=object),
+                means=means,
+                stds=stds,
+                mins=mins,
+                maxs=maxs,
+                nzmins=nzmins,
+            )
+
+    # Centers/scales default to (mean, std). For "minmax" we override to
+    # (min, max-min); for "na" we use (0, 1) so normalization is a no-op.
+    # "log1p" is not handled here — ERA5Dataset._custom_normalize applies
+    # torch.log1p directly and ignores centers/scales for that channel.
+    centers = means.clone()
+    scales = stds.clone()
+    if custom_norm:
+        for i in range(num_total):
+            if custom_norm[i] == "minmax":
+                centers[i] = mins[i]
+                scales[i] = maxs[i] - mins[i]
+            elif custom_norm[i] == "na":
+                centers[i] = 0
+                scales[i] = 1
+    for ds in datasets:
+        ds.set_centers_scales(centers, scales)
+        ds.set_nonzeromins(nzmins)
+
+
+def _resolve_split_indices(dates, date_range, label):
+    """Return ``(start, end)`` bundle indices for a date range.
+
+    Inclusive on both endpoints. The trainer always loads the union
+    ``train_range ∪ val_range``, so the out-of-window check below only fires
+    for direct callers (tests, ad-hoc scripts) that build a smaller bundle.
+    """
+    if dates is None:
+        raise ValueError(
+            f"{label} requires a dates array on the bundle / builder."
+        )
+    start = np.datetime64(str(date_range[0]))
+    end = np.datetime64(str(date_range[1]))
+    if start < dates[0] or end > dates[-1]:
+        raise ValueError(
+            f"{label} ({date_range[0]} .. {date_range[1]}) falls outside the "
+            f"loaded date window ({dates[0]} .. {dates[-1]})."
+        )
+    start_idx = int(np.searchsorted(dates, start, side="left"))
+    end_idx = int(np.searchsorted(dates, end, side="right"))
+    return start_idx, end_idx
+
+
+def get_train_val_dataloaders(
+    batch_size,
+    data_array,
+    *,
+    num_prognostic,
+    train_range,
+    val_range=None,
+    num_forcing=0,
+    static_fields=None,
+    custom_norm=None,
     history_size=2,
-    split=(0.9, 0.1),
     distributed=None,
     device=None,
     steps=1,
@@ -43,189 +274,154 @@ def get_dataloaders(
     persistent_workers=True,
     variables=None,
 ):
-    if custom_norm is None:
-        custom_norm = []
-    # data_array is either a single (C, T, ...) array or a list of (T, ...) arrays
-    # (one per variable, e.g. from memory-mapped files).  The list form uses
-    # MultiERA5Dataset which indexes as data_array[c][t, ...].
-    is_multi = isinstance(data_array, (list, tuple))
-    if not is_multi:
-        data_array = np.ascontiguousarray(np.swapaxes(data_array, 0, 1))  # (C, T, ...) -> (T, C, ...)
-    if is_multi:
-        train_ds = MultiERA5Dataset(
-            [da[: int(da.shape[0] * split[0])] for da in data_array],
-            torch.get_default_dtype(),
-            num_prognostic=num_prognostic,
-            num_forcing=num_forcing,
-            static_fields=static_fields,
-            custom_norm=custom_norm,
-            dt=dt,
-            history_size=history_size,
-            future_size=steps,
-            dates=(
-                dates[: int(dates.shape[0] * split[0])] if dates is not None else None
-            ),
-        )
-    else:
-        train_ds = ERA5Dataset(
-            data_array[: int(data_array.shape[0] * split[0])],
-            torch.get_default_dtype(),
-            num_prognostic=num_prognostic,
-            num_forcing=num_forcing,
-            static_fields=static_fields,
-            custom_norm=custom_norm,
-            dt=dt,
-            history_size=history_size,
-            future_size=steps,
-            dates=(
-                dates[: int(dates.shape[0] * split[0])] if dates is not None else None
-            ),
-        )
-    train_ds.variables = list(variables or [])
-    if distributed:
-        train_sampler = DistributedSampler(train_ds)  # shuffles by default
-    else:
-        train_sampler = None
-    train_dataloader = DataLoader(
-        train_ds,
-        batch_size=batch_size,
-        shuffle=(train_sampler is None),
-        sampler=train_sampler,
-        pin_memory=torch.cuda.is_available(),
-        num_workers=num_workers,
-        prefetch_factor=1 if num_workers > 0 else None,
-        persistent_workers=persistent_workers and num_workers > 0,
+    """Build train + val dataloaders by slicing ``data_array`` on calendar dates.
+
+    ``train_range`` and ``val_range`` are ``("YYYY-MM-DD", "YYYY-MM-DD")``
+    pairs, both endpoints inclusive (WeatherBench convention). Both ranges
+    must lie within the bundle's loaded ``dates`` window. Returns
+    ``(train_dataloader, val_dataloader)``; ``val_dataloader`` is ``None``
+    when ``val_range`` is omitted.
+    """
+    data_array, num_total, custom_norm = _prepare_inputs(
+        data_array, num_prognostic, num_forcing, static_fields, custom_norm
     )
 
-    if split[1] > 0:
-        if is_multi:
-            val_ds = MultiERA5Dataset(
-                [
-                    da[
-                        int(da.shape[0] * split[0]) : int(
-                            da.shape[0] * (split[0] + split[1])
-                        ),
-                    ]
-                    for da in data_array
-                ],
-                torch.get_default_dtype(),
-                num_prognostic=num_prognostic,
-                num_forcing=num_forcing,
-                static_fields=static_fields,
-                custom_norm=custom_norm,
-                dt=dt,
-                history_size=history_size,
-                future_size=steps,
-                dates=(
-                    dates[
-                        int(dates.shape[0] * split[0]) : int(
-                            dates.shape[0] * (split[0] + split[1])
-                        )
-                    ]
-                    if dates is not None
-                    else None
-                ),
-            )
-            val_ds.variables = list(variables or [])
-        else:
-            val_ds = ERA5Dataset(
-                data_array[
-                    int(data_array.shape[0] * split[0]) : int(
-                        data_array.shape[0] * (split[0] + split[1])
-                    ),
-                ],
-                torch.get_default_dtype(),
-                num_prognostic=num_prognostic,
-                num_forcing=num_forcing,
-                static_fields=static_fields,
-                custom_norm=custom_norm,
-                dt=dt,
-                history_size=history_size,
-                future_size=steps,
-                dates=(
-                    dates[
-                        int(dates.shape[0] * split[0]) : int(
-                            dates.shape[0] * (split[0] + split[1])
-                        )
-                    ]
-                    if dates is not None
-                    else None
-                ),
-            )
-            val_ds.variables = list(variables or [])
-        if distributed:
-            val_sampler = DistributedSampler(
-                val_ds, shuffle=False
-            )  # no need to shuffle for validation
-        else:
-            val_sampler = None
-        val_dataloader = DataLoader(
+    train_start, train_end_idx = _resolve_split_indices(
+        dates, train_range, "train_range"
+    )
+    if val_range is not None:
+        val_start, val_end_idx = _resolve_split_indices(
+            dates, val_range, "val_range"
+        )
+    else:
+        val_start = val_end_idx = None
+
+    common_kw = dict(
+        dates=dates,
+        num_prognostic=num_prognostic,
+        num_forcing=num_forcing,
+        static_fields=static_fields,
+        custom_norm=custom_norm,
+        dt=dt,
+        history_size=history_size,
+        future_size=steps,
+    )
+    train_ds = _build_dataset(data_array, train_start, train_end_idx, **common_kw)
+    val_ds = (
+        _build_dataset(data_array, val_start, val_end_idx, **common_kw)
+        if val_start is not None
+        else None
+    )
+
+    train_dataloader = _wrap(
+        train_ds,
+        batch_size=batch_size,
+        shuffle=True,
+        distributed=distributed,
+        num_workers=num_workers,
+        persistent_workers=persistent_workers,
+    )
+    val_dataloader = (
+        _wrap(
             val_ds,
             batch_size=batch_size,
-            shuffle=False,  # no need to shuffle for validation
-            sampler=val_sampler,
-            pin_memory=torch.cuda.is_available(),
-            num_workers=2,
-            prefetch_factor=1,
-            persistent_workers=True,
-        )
-    else:
-        val_ds = None
-        val_sampler = None
-        val_dataloader = None
-
-    # Determine total number of input channels (dynamic + static)
-    if is_multi:
-        num_dynamic = len(data_array)
-    else:
-        num_dynamic = data_array.shape[1]  # after swapaxes: (T, C, ...)
-    num_static = len(static_fields) if static_fields else 0
-    num_total = num_dynamic + num_static
-
-    # Load or compute raw statistics (dataset property, independent of custom_norm)
-    if stats_path is not None and _stats_cache_matches(stats_path, train_ds.variables):
-        with np.load(stats_path) as stats:
-            means = torch.from_numpy(stats["means"])
-            stds = torch.from_numpy(stats["stds"])
-            mins = torch.from_numpy(stats["mins"])
-            maxs = torch.from_numpy(stats["maxs"])
-            nzmins = torch.from_numpy(stats["nzmins"])
-    else:
-        means, stds, mins, maxs, nzmins = compute_dataloader_stats(
-            train_dataloader,
-            num_total,
+            shuffle=False,
             distributed=distributed,
-            device=device,
-            masks=masks,
+            num_workers=num_workers,
+            persistent_workers=persistent_workers,
         )
-        if ismain() and stats_path is not None:
-            np.savez(
-                stats_path,
-                variables=np.array(train_ds.variables, dtype=object),
-                means=means,
-                stds=stds,
-                mins=mins,
-                maxs=maxs,
-                nzmins=nzmins,
-            )
+        if val_ds is not None
+        else None
+    )
 
-    # Derive centers/scales from raw stats + custom_norm (always recomputed)
-    centers = means.clone()
-    scales = stds.clone()
-    if custom_norm:
-        for i in range(num_total):
-            if custom_norm[i] == "minmax":
-                centers[i] = mins[i]
-                scales[i] = maxs[i] - mins[i]
-            elif custom_norm[i] == "na":
-                centers[i] = 0
-                scales[i] = 1
-    train_ds.set_centers_scales(centers, scales)
-    train_ds.set_nonzeromins(nzmins)
-    if val_ds is not None:
-        val_ds.set_centers_scales(centers, scales)
-        val_ds.set_nonzeromins(nzmins)
-    return train_dataloader, val_dataloader, train_sampler, val_sampler
+    datasets = (train_ds,) if val_ds is None else (train_ds, val_ds)
+    _attach_stats(
+        datasets,
+        variables=variables or [],
+        stats_dataloader=train_dataloader,
+        num_total=num_total,
+        custom_norm=custom_norm,
+        stats_path=stats_path,
+        distributed=distributed,
+        device=device,
+        masks=masks,
+    )
+    return train_dataloader, val_dataloader
+
+
+def get_test_dataloader(
+    batch_size,
+    data_array,
+    *,
+    num_prognostic,
+    num_forcing=0,
+    static_fields=None,
+    custom_norm=None,
+    history_size=2,
+    distributed=None,
+    device=None,
+    steps=1,
+    dt=1,
+    dates=None,
+    masks=None,
+    stats_path=None,
+    num_workers=0,
+    persistent_workers=False,
+    variables=None,
+):
+    """Build a single test/predict dataloader covering the entire ``data_array``.
+
+    Stats handling is fail-fast: the cache at ``stats_path`` must exist and its
+    ``variables`` must match the requested ``variables``. Pass
+    ``stats_path=None`` to recompute on the test slice without saving — the
+    only escape hatch (and one that should be used sparingly, since stats
+    computed on a held-out test slice are not the stats the model was trained
+    against).
+    """
+    if stats_path is not None:
+        if not variables:
+            raise ValueError(
+                "get_test_dataloader requires variables= when stats_path is set "
+                "so the cache contract can be checked."
+            )
+        _require_valid_stats_cache(stats_path, variables)
+    data_array, num_total, custom_norm = _prepare_inputs(
+        data_array, num_prognostic, num_forcing, static_fields, custom_norm
+    )
+
+    test_ds = _build_dataset(
+        data_array,
+        0,
+        None,
+        dates=dates,
+        num_prognostic=num_prognostic,
+        num_forcing=num_forcing,
+        static_fields=static_fields,
+        custom_norm=custom_norm,
+        dt=dt,
+        history_size=history_size,
+        future_size=steps,
+    )
+    test_dataloader = _wrap(
+        test_ds,
+        batch_size=batch_size,
+        shuffle=False,
+        distributed=distributed,
+        num_workers=num_workers,
+        persistent_workers=persistent_workers,
+    )
+    _attach_stats(
+        (test_ds,),
+        variables=variables or [],
+        stats_dataloader=test_dataloader,
+        num_total=num_total,
+        custom_norm=custom_norm,
+        stats_path=stats_path,
+        distributed=distributed,
+        device=device,
+        masks=masks,
+    )
+    return test_dataloader
 
 
 def compute_dataloader_stats(
