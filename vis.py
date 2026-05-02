@@ -45,8 +45,21 @@ def plot_prediction(
     steps = output.shape[0]
     assert dates.size == steps, "Dates length must match the number of steps"
     proj = ccrs.PlateCarree()
-    extent = [lon[0], lon[-1], lat[-1], lat[0]]
-    print(extent)
+    lon = np.asarray(lon)
+    lat = np.asarray(lat)
+    extent = [float(np.nanmin(lon)), float(np.nanmax(lon)),
+              float(np.nanmin(lat)), float(np.nanmax(lat))]
+    # A two-value latitude input is a geographic bounds tuple, not a row-order
+    # vector. The model arrays are stored north-to-south, matching ERA5/GloFAS
+    # latitude order, so their first row should be drawn at the northern edge.
+    x_ticks = [float(x) for x in np.linspace(extent[0], extent[1], 3)]
+    y_ticks = [float(y) for y in np.linspace(extent[2], extent[3], 3)]
+    lon_formatter = mticker.FuncFormatter(
+        lambda x, pos: f"{abs(float(x)):g}{'E' if x > 0 else 'W' if x < 0 else ''}"
+    )
+    lat_formatter = mticker.FuncFormatter(
+        lambda y, pos: f"{abs(float(y)):g}{'N' if y > 0 else 'S' if y < 0 else ''}"
+    )
     cmap = "viridis"
     cmap = cmaps.WhiteBlueGreenYellowRed
     cmap = cmaps.deep
@@ -97,7 +110,7 @@ def plot_prediction(
 
         # --- Panel (a): Model input (last element in the history sequence) ---
         ax = axs[0]
-        ax.set_extent(extent, crs=proj)
+        # ax.set_extent(extent, crs=proj)
         im = ax.imshow(
             _apply_mask(input[-1]),
             cmap=cmap,
@@ -131,14 +144,10 @@ def plot_prediction(
         gl.bottom_labels = True
         gl.xlines = False
         gl.ylines = False
-        gl.xlocator = mticker.FixedLocator(
-            [lon[len(lon) // 10], lon[len(lon) // 2], lon[-(len(lon) // 10 + 1)]]
-        )
-        gl.ylocator = mticker.FixedLocator(
-            [lat[len(lat) // 10], lat[len(lat) // 2], lat[-len(lat) // 10 + 1]]
-        )
-        gl.xformatter = LONGITUDE_FORMATTER
-        gl.yformatter = LATITUDE_FORMATTER
+        gl.xlocator = mticker.FixedLocator(x_ticks)
+        gl.ylocator = mticker.FixedLocator(y_ticks)
+        gl.xformatter = lon_formatter
+        gl.yformatter = lat_formatter
         cbar = fig.colorbar(
             im,
             ax=ax,
@@ -152,7 +161,6 @@ def plot_prediction(
         # --- Panel (b): Ground truth ---
         # In diff mode, shows (target - input) to highlight the change
         ax = axs[1]
-        ax.set_extent(extent, crs=proj)
         if diff:
             im = ax.imshow(
                 _apply_mask(target[step] - input[-1]),
@@ -213,19 +221,14 @@ def plot_prediction(
         gl.bottom_labels = True
         gl.xlines = False
         gl.ylines = False
-        gl.xlocator = mticker.FixedLocator(
-            [lon[len(lon) // 10], lon[len(lon) // 2], lon[-(len(lon) // 10 + 1)]]
-        )
-        gl.ylocator = mticker.FixedLocator(
-            [lat[len(lat) // 10], lat[len(lat) // 2], lat[-len(lat) // 10 + 1]]
-        )
-        gl.xformatter = LONGITUDE_FORMATTER
-        gl.yformatter = LATITUDE_FORMATTER
+        gl.xlocator = mticker.FixedLocator(x_ticks)
+        gl.ylocator = mticker.FixedLocator(y_ticks)
+        gl.xformatter = lon_formatter
+        gl.yformatter = lat_formatter
 
         # --- Panel (c): Model prediction ---
         # In diff mode, shows (prediction - input) to highlight the predicted change
         ax = axs[2]
-        ax.set_extent(extent, crs=proj)
         if diff:
             im = ax.imshow(
                 _apply_mask(output[step] - input[-1]),
@@ -286,14 +289,10 @@ def plot_prediction(
         gl.bottom_labels = True
         gl.xlines = False
         gl.ylines = False
-        gl.xlocator = mticker.FixedLocator(
-            [lon[len(lon) // 10], lon[len(lon) // 2], lon[-(len(lon) // 10 + 1)]]
-        )
-        gl.ylocator = mticker.FixedLocator(
-            [lat[len(lat) // 10], lat[len(lat) // 2], lat[-len(lat) // 10 + 1]]
-        )
-        gl.xformatter = LONGITUDE_FORMATTER
-        gl.yformatter = LATITUDE_FORMATTER
+        gl.xlocator = mticker.FixedLocator(x_ticks)
+        gl.ylocator = mticker.FixedLocator(y_ticks)
+        gl.xformatter = lon_formatter
+        gl.yformatter = lat_formatter
 
         # Save figure (defaults to '{varname}_step{step}.png' if savepath not given)
         outpath = savepath or f"{varname}_step{step}.png"
