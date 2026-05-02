@@ -56,16 +56,6 @@ class InputBundle:
     grid_size: Tuple[int, int]
 
 
-def _cache_variables_match(path: str, variables: Sequence[str], key: str = "variables") -> bool:
-    if not os.path.exists(path):
-        return False
-    with np.load(path, allow_pickle=True) as cache:
-        if key not in cache.files:
-            return False
-        cached_variables = list(cache[key])
-    return cached_variables == list(variables)
-
-
 def _resolve_index_range(
     *,
     date_range: Tuple,
@@ -104,7 +94,6 @@ def load_input_data(
     *,
     date_range: Tuple,
     device=None,
-    cache_masks: bool = True,
     verbose: bool = True,
 ) -> InputBundle:
     """Load every input array referenced by ``config`` for a calendar date slice.
@@ -123,9 +112,10 @@ def load_input_data(
     device:
         Used only for the distributed ``all_reduce_scalar`` / ``barrier``
         calls in the mmap branch. Pass ``self.device`` from the caller.
-    cache_masks:
-        If True (default), read/write ``{inputdir}/masks.npz`` keyed on the
-        variable list.
+
+    The mask file ``{inputdir}/masks.npz`` is required and never written here.
+    Build it once with ``data/build_dataset_masks.py`` after the per-variable
+    ``.npy`` files are (re)generated.
     """
 
     inputdir = config["inputdir"]
@@ -206,39 +196,33 @@ def load_input_data(
             )
             data_array[k, :] = fv[start_idx:end_idx]
 
-    # 5. Build masks. Cache hit avoids the per-channel zero-scan.
+    # 5. Load masks. Read-only at runtime — built offline by
+    #    data/build_dataset_masks.py so the mask reflects the full dataset
+    #    rather than whatever date_range happens to be in flight. The file
+    #    stores one 2D mask per variable name; we pick the rows we need and
+    #    stack in load order.
     if ismain() and verbose:
         tr_start = timeit.default_timer()
     masks_path = f"{inputdir}/masks.npz"
-    legacy_masks_path = f"{inputdir}/masks.npy"
-    if cache_masks:
-        if os.path.exists(masks_path) and not _cache_variables_match(
-            masks_path, load_variables
-        ):
-            os.remove(masks_path)
-        if os.path.exists(legacy_masks_path) and not os.path.exists(masks_path):
-            os.remove(legacy_masks_path)
-    if cache_masks and os.path.exists(masks_path):
-        with np.load(masks_path, allow_pickle=True) as masks_data:
-            masks = masks_data["masks"]
-    else:
-        masks = np.empty(
-            [len(load_variables), grid_size[0], grid_size[1]], dtype=bool
+    if not os.path.exists(masks_path):
+        raise FileNotFoundError(
+            f"Mask file {masks_path} is missing. Build it with:\n"
+            f"  python data/build_dataset_masks.py --inputdir {inputdir}"
         )
-        for k in range(num_dynamic):
-            masks[k] = np.all(data_array[k][:] == 0, axis=0)
-        for k, sf in enumerate(static_fields):
-            masks[num_dynamic + k] = sf == 0
-        masks = np.invert(masks)
-        if cache_masks and ismain():
-            np.savez(
-                masks_path,
-                variables=np.array(load_variables, dtype=object),
-                masks=masks,
+    with np.load(masks_path) as masks_data:
+        available = set(masks_data.files)
+        missing = [v for v in load_variables if v not in available]
+        if missing:
+            raise ValueError(
+                f"Mask file {masks_path} is missing variables: {missing}\n"
+                f"  available: {sorted(available)}\n"
+                f"  requested: {list(load_variables)}\n"
+                f"Rebuild with: python data/build_dataset_masks.py --inputdir {inputdir}"
             )
+        masks = np.stack([masks_data[v] for v in load_variables], axis=0)
     if ismain() and verbose:
         elapsed = timeit.default_timer() - tr_start
-        print(f"Computing physical masks takes {elapsed:.3f}s.")
+        print(f"Loading physical masks takes {elapsed:.3f}s.")
 
     return InputBundle(
         data_array=data_array,

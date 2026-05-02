@@ -39,11 +39,14 @@ def _write_synthetic_inputdir(
     dynamic_vars=("river_discharge", "runoff", "snow"),
     static_vars=("dem",),
     seed=0,
+    write_masks=True,
 ):
     """Lay out a fake ``inputdir`` with per-variable ``.npy`` files.
 
     Returns ``(config, expected)`` where ``expected`` carries the raw arrays
-    written to disk so tests can compare against them.
+    written to disk so tests can compare against them. By default also writes
+    ``masks.npz`` since ``load_input_data`` now requires it as a dataset
+    artifact (built offline by ``data/build_dataset_masks.py``).
     """
     rng = np.random.default_rng(seed)
     expected = {}
@@ -69,11 +72,19 @@ def _write_synthetic_inputdir(
         np.linspace(-130.0, -60.0, W).astype(np.float32),
     )
     expected["dates"] = dates
+    in_variables = list(dynamic_vars) + list(static_vars)
+    if write_masks:
+        per_var = {}
+        for var in dynamic_vars:
+            per_var[var] = np.invert(np.all(expected[var] == 0, axis=0))
+        for var in static_vars:
+            per_var[var] = expected[var] != 0
+        np.savez(os.path.join(tmpdir, "masks.npz"), **per_var)
     config = {
         "inputdir": tmpdir,
         "step_interval_tag": TAG,
         "file_label": RANGE_LABEL,
-        "in_variables": list(dynamic_vars) + list(static_vars),
+        "in_variables": in_variables,
         "num_static": len(static_vars),
         "num_forcing": 0,
     }
@@ -87,7 +98,7 @@ class DateRangeSlicing(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             config, expected = _write_synthetic_inputdir(tmp, T=20)
             bundle = load_input_data(
-                config, date_range=date_range, cache_masks=False, verbose=False
+                config, date_range=date_range, verbose=False
             )
             self.assertEqual(len(bundle.dates), expected_end - expected_start)
             self.assertEqual(bundle.dates[0], expected["dates"][expected_start])
@@ -123,7 +134,6 @@ class DateRangeSlicing(unittest.TestCase):
                 load_input_data(
                     config,
                     date_range=(_date(10), _date(5)),
-                    cache_masks=False,
                     verbose=False,
                 )
 
@@ -134,7 +144,6 @@ class DateRangeSlicing(unittest.TestCase):
                 bundle = load_input_data(
                     config,
                     date_range=(_date(-2), _date(25)),
-                    cache_masks=False,
                     verbose=False,
                 )
             self.assertEqual(bundle.dates[0], expected["dates"][0])
@@ -152,7 +161,6 @@ class MaskCorrectness(unittest.TestCase):
             bundle = load_input_data(
                 config,
                 date_range=(_date(0), _date(19)),
-                cache_masks=False,
                 verbose=False,
             )
             dyn_vars = ("river_discharge", "runoff", "snow")
@@ -179,7 +187,7 @@ class MmapBranch(unittest.TestCase):
             full = (_date(0), _date(11))
 
             bundle1 = load_input_data(
-                config, date_range=full, cache_masks=False, verbose=False
+                config, date_range=full, verbose=False
             )
             for var in ("river_discharge", "runoff", "snow"):
                 self.assertTrue(
@@ -195,7 +203,7 @@ class MmapBranch(unittest.TestCase):
                 for var in ("river_discharge", "runoff", "snow")
             }
             bundle2 = load_input_data(
-                config, date_range=full, cache_masks=False, verbose=False
+                config, date_range=full, verbose=False
             )
             for var, mt in mtimes_before.items():
                 self.assertEqual(
@@ -215,52 +223,66 @@ class MmapBranch(unittest.TestCase):
             config["mmapdir"] = mm_tmp
             full = (_date(0), _date(11))
             load_input_data(
-                config, date_range=full, cache_masks=False, verbose=False
+                config, date_range=full, verbose=False
             )
             target = os.path.join(mm_tmp, f"runoff_{TAG}_{RANGE_LABEL}.npy")
             with open(target, "ab") as f:
                 f.truncate(os.path.getsize(target) - 1)
             bad_size = os.path.getsize(target)
             load_input_data(
-                config, date_range=full, cache_masks=False, verbose=False
+                config, date_range=full, verbose=False
             )
             self.assertNotEqual(os.path.getsize(target), bad_size)
 
 
-class MaskCacheRoundtrip(unittest.TestCase):
-    """``cache_masks=True`` should write ``masks.npz`` on first call and
-    reuse it on the second."""
+class MaskFileContract(unittest.TestCase):
+    """``masks.npz`` is a required dataset artifact built by
+    ``data/build_dataset_masks.py``. Runtime reads it by variable name and
+    never writes it. Missing file or missing variables must raise."""
 
-    def test_cache_written_and_reused(self):
+    def test_missing_mask_file_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config, _ = _write_synthetic_inputdir(tmp, T=10, write_masks=False)
+            full = (_date(0), _date(9))
+            with self.assertRaises(FileNotFoundError):
+                load_input_data(config, date_range=full, verbose=False)
+
+    def test_missing_variable_in_mask_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config, _ = _write_synthetic_inputdir(tmp, T=10)
+            # Rewrite masks.npz without one of the variables the config asks for.
+            cache_path = os.path.join(tmp, "masks.npz")
+            with np.load(cache_path) as cache:
+                kept = {k: cache[k] for k in cache.files if k != "snow"}
+            np.savez(cache_path, **kept)
+            full = (_date(0), _date(9))
+            with self.assertRaises(ValueError):
+                load_input_data(config, date_range=full, verbose=False)
+
+    def test_reordered_variables_load_in_requested_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config, expected = _write_synthetic_inputdir(tmp, T=10)
+            # Name-keyed mask file supports any ordering of the same variables.
+            new_order = ["runoff", "river_discharge", "snow", "dem"]
+            config["in_variables"] = new_order
+            full = (_date(0), _date(9))
+            bundle = load_input_data(config, date_range=full, verbose=False)
+            self.assertEqual(bundle.variables, new_order)
+            for k, var in enumerate(new_order[:-1]):  # dynamic vars
+                expected_mask = np.invert(np.all(expected[var] == 0, axis=0))
+                np.testing.assert_array_equal(bundle.masks[k], expected_mask)
+            np.testing.assert_array_equal(
+                bundle.masks[-1], expected["dem"] != 0
+            )
+
+    def test_runtime_never_writes_mask(self):
         with tempfile.TemporaryDirectory() as tmp:
             config, _ = _write_synthetic_inputdir(tmp, T=10)
             cache_path = os.path.join(tmp, "masks.npz")
+            mt_before = os.path.getmtime(cache_path)
             full = (_date(0), _date(9))
-            self.assertFalse(os.path.exists(cache_path))
-            b1 = load_input_data(
-                config, date_range=full, cache_masks=True, verbose=False
-            )
-            self.assertTrue(os.path.exists(cache_path))
-            mt = os.path.getmtime(cache_path)
-            b2 = load_input_data(
-                config, date_range=full, cache_masks=True, verbose=False
-            )
-            self.assertEqual(os.path.getmtime(cache_path), mt)
-            np.testing.assert_array_equal(b1.masks, b2.masks)
-
-    def test_cache_invalidated_on_variable_change(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            config, _ = _write_synthetic_inputdir(tmp, T=10)
-            full = (_date(0), _date(9))
-            load_input_data(
-                config, date_range=full, cache_masks=True, verbose=False
-            )
-            # Reorder variables: cache key (variables list) no longer matches.
-            config["in_variables"] = ["runoff", "river_discharge", "snow", "dem"]
-            b = load_input_data(
-                config, date_range=full, cache_masks=True, verbose=False
-            )
-            self.assertEqual(b.variables, ["runoff", "river_discharge", "snow", "dem"])
+            load_input_data(config, date_range=full, verbose=False)
+            self.assertEqual(os.path.getmtime(cache_path), mt_before)
 
 
 class BundleShape(unittest.TestCase):
@@ -272,7 +294,6 @@ class BundleShape(unittest.TestCase):
             bundle = load_input_data(
                 config,
                 date_range=(_date(0), _date(14)),
-                cache_masks=False,
                 verbose=False,
             )
             self.assertIsInstance(bundle, InputBundle)
