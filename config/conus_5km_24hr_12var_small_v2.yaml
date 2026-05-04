@@ -1,0 +1,94 @@
+steps: 1
+step_interval_tag: 24hr
+batch_size: 8
+# Role order is normalized as prognostic -> forcing -> static.
+# Only prognostic targets should carry init_log_var / prior_weight.
+variables:
+  - name: river_discharge_in_the_last_24_hours
+    role: prognostic
+    norm: log1p
+    target: true
+    init_log_var: -4.24
+    prior_weight: 1.0
+  - name: runoff_water_equivalent
+    role: prognostic
+    norm: log1p
+    target: true
+    init_log_var: -3.17
+    prior_weight: 1.0
+  - name: snow_depth_water_equivalent
+    role: prognostic
+    norm: log1p
+    target: true
+    init_log_var: -3.00
+    prior_weight: 1.0
+  - name: soil_wetness_index
+    role: prognostic
+    norm: minmax
+    target: true
+    init_log_var: -4.48
+    prior_weight: 1.0
+  - name: runoff
+    role: forcing
+    norm: log1p
+  - name: total_precipitation
+    role: forcing
+    norm: log1p
+  - name: total_evaporation
+    role: forcing
+    norm: std
+  - name: volumetric_soil_water_layer_1
+    role: forcing
+    norm: minmax
+  - name: surface_solar_radiation_downwards
+    role: forcing
+    norm: std
+  - name: 2m_temperature
+    role: forcing
+    norm: std
+  - name: dem
+    role: static
+    norm: std
+  - name: uparea
+    role: static
+    norm: log1p
+inputdir: /lcrc/project/generative_hydrology/hongzh/conus_5km
+file_label: '2005-2024'
+splits:
+  train_range: ['2005-01-01', '2022-12-31']
+  val_range:   ['2023-01-01', '2023-12-31']
+  test_range:  ['2024-01-01', '2024-11-01']
+# Optional: omit group to default to the final path component of outdir.
+outdir: conus_5km_24hr_dt1_lcrc_gated_apr12_small_v2
+hot_start: true
+fine_tune: false
+wandblogger: false
+no_validation: false
+loss: wmae # wmae, wmse, or any PyTorch nn loss (e.g., MSELoss, L1Loss, HuberLoss, SmoothL1Loss)
+uncertainty_loss: true
+#### Optional ####
+mmapdir: /scratch
+history_size: 2
+amp: true
+#### Model parameters ####
+parameters:
+  model: swinrope # swinv2 or swinrope. swinv2 uses ape. swinrope uses rope
+  patch_size: 2
+  embed_dim: 192
+  window_size: 8
+  depths: '1 2 4'
+  epochs: 2000
+  warmup_epochs: 2
+  weight_decay: 1e-8 # unused
+  base_lr: 5e-04
+  warmup_lr: 1e-08
+  min_lr: 1e-07
+  lr_scheduler_name: cosine
+  lr_scheduler_epochs_per_cycle: 20
+  lr_scheduler_decay_epochs: 20 # only for step lr
+  lr_scheduler_decay_rate: 0.1 # only for step lr
+  lr_scheduler_multisteps: []
+  lr_scheduler_warmup_prefix: true
+  use_checkpoint: true
+  gated_attn: true
+  use_fused_attn: true

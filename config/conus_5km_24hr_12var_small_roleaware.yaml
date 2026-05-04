@@ -1,7 +1,7 @@
-base: conus_5km_24hr_12var_small.yaml
+base: conus_5km_24hr_12var_small_v2.yaml
 
 # Optional: omit group to default to the final path component of outdir.
-outdir: conus_5km_24hr_dt1_lcrc_gated_mar18_small_roleaware
+outdir: conus_5km_24hr_dt1_lcrc_gated_may03_small_roleaware
 
 parameters:
   role_aware_patch_embed: true
