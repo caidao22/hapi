@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Summary
 
-Swin-Flood: a Swin Transformer V2 model for gridded hydrological forecasting. The current codebase supports metadata-first variable configs, prognostic / forcing / static role splits, role-aware patch embedding, and checkpoint remapping under variable schema evolution.
+Hapi: a Swin Transformer V2 model for gridded hydrological forecasting. The current codebase supports metadata-first variable configs, prognostic / forcing / static role splits, role-aware patch embedding, and checkpoint remapping under variable schema evolution.
 
 ## Common Commands
 

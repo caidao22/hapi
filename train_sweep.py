@@ -39,7 +39,7 @@ sweep_configuration = {
 }
 
 if args.create_sweep:
-    sweep_id = wandb.sweep(sweep=sweep_configuration, project="swin-flood-arch-sweep")
+    sweep_id = wandb.sweep(sweep=sweep_configuration, project="hapi-arch-sweep")
     print(f"SWEEP_ID={sweep_id}")
 else:
     import torch
@@ -53,14 +53,14 @@ else:
 
     if args.sweep_id is None:
         # Create a new sweep and immediately run an agent
-        sweep_id = wandb.sweep(sweep=sweep_configuration, project="swin-flood-arch-sweep")
+        sweep_id = wandb.sweep(sweep=sweep_configuration, project="hapi-arch-sweep")
     else:
         sweep_id = args.sweep_id
         # If sweep_id doesn't contain '/', add entity/project prefix
         if '/' not in sweep_id:
             api = wandb.Api()
             entity = api.default_entity
-            sweep_id = f"{entity}/swin-flood-arch-sweep/{sweep_id}"
+            sweep_id = f"{entity}/hapi-arch-sweep/{sweep_id}"
 
     config = load_yaml_config(args.yaml_config)
     config = normalize_variable_config(config)
@@ -72,7 +72,7 @@ else:
     config["hot_start"] = False
     config["save_checkpoint"] = False
     config["wandblogger"] = True
-    config["wandb_project"] = "swin-flood-arch-sweep"
+    config["wandb_project"] = "hapi-arch-sweep"
     os.makedirs(config["outdir"], exist_ok=True)
     save_yaml_config(config, os.path.join(config["outdir"], "config.resolved.yaml"))
     # Disable mmapdir to avoid read-write conflicts between parallel agents
@@ -98,7 +98,7 @@ else:
             # tr.train() will skip its own init when it sees wandb.run is set.
             run = wandb.init(
                 dir=config["outdir"],
-                project=config.get("wandb_project", "swin-flood"),
+                project=config.get("wandb_project", "hapi"),
             )
             config["parameters"].update(run.config)
 

@@ -10,6 +10,7 @@ import shutil
 import argparse
 import math
 import os
+import random
 import wandb
 
 from lr_scheduler import build_scheduler
@@ -695,7 +696,7 @@ class trainer:
             ):  # culprit: wandb sweep does not work for multi-rank training since config parameters do not exist on some ranks
                 run = wandb.init(
                     dir=self.config["outdir"],
-                    project="swin-flood",
+                    project="hapi",
                     group=self.config["group"],
                     id=self.config["group"] + "_rank" + str(self.conn.rank),
                     resume=("allow" if self.config["hot_start"] else None),
@@ -704,7 +705,7 @@ class trainer:
             else:
                 run = wandb.init(
                     dir=self.config["outdir"],
-                    project=self.config.get("wandb_project", "swin-flood"),
+                    project=self.config.get("wandb_project", "hapi"),
                 )
             self.config["parameters"].update(
                 run.config
@@ -941,6 +942,10 @@ class trainer:
         track_gpu = getattr(self.args, "gpu_prof", False)
         gpu_events = [] if track_gpu else None
         steps = self.config["steps"]
+        # Random-K rollout: sample k ~ Uniform{1, steps} per batch so every
+        # rollout length gets gradient coverage. Seed by epoch so all DDP
+        # ranks pick the same k sequence — otherwise slow ranks straggle.
+        k_rng = random.Random(epoch)
         for i, (input, target, _) in enumerate(self.train_dataloader):
             if track_gpu:
                 ev_start = torch.cuda.Event(enable_timing=True)
@@ -958,8 +963,11 @@ class trainer:
             # that gradient checkpointing relies on during recomputation.
             # Detach frees each intermediate graph immediately, keeping peak
             # memory at ~1 forward/backward pass.
-            for j in range(steps):  # multistep rollout
-                is_last_step = (j == steps - 1)
+            # First batch of each epoch uses the full horizon so the diagnostic
+            # per-variable table covers every rollout step.
+            k_eff = steps if i == 0 else k_rng.randint(1, steps)
+            for j in range(k_eff):  # multistep rollout (k_eff <= steps)
+                is_last_step = (j == k_eff - 1)
                 output = self.model(input)  # input [B T C H W]
                 if self._masks_prognostic is not None:
                     output = output * self._masks_prognostic
@@ -1018,8 +1026,9 @@ class trainer:
                 lr_info = "lr: %.2e" % self.optimizer.param_groups[0]["lr"]
                 if self.loss_params is not None:
                     lr_info += "  unc_lr: %.2e" % self.optimizer.param_groups[1]["lr"]
+                k_info = ("  k: %d/%d" % (k_eff, steps)) if steps > 1 else ""
                 print(
-                    "  [%5d/%*d]  loss: %.2e  %s%s"
+                    "  [%5d/%*d]  loss: %.2e  %s%s%s"
                     % (
                         epoch + 1,
                         step_w,
@@ -1027,6 +1036,7 @@ class trainer:
                         loss.item(),
                         lr_info,
                         wt_info,
+                        k_info,
                     )
                 )
             if hasattr(self, "lr_scheduler"):

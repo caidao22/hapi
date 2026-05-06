@@ -106,10 +106,13 @@ class inference(trainer):
         idx_list = []
         pred_list = []
         target_list = []
+        n_batches = len(self.test_dataloader)
+        log_every = max(1, n_batches // 50)
+        if ismain():
+            print(f"predicting {n_batches} batches ({self.config['steps']}-step rollout)...", flush=True)
         with torch.no_grad():
             pred_start = timeit.default_timer()
             for i, (input, target, index) in enumerate(self.test_dataloader):
-                print(index)
                 input, target = input.to(self.device), target.to(self.device)
                 for j in range(self.config["steps"]):  # multistep rollout
                     output = self.model(input)  # input [B T C H W]
@@ -131,6 +134,15 @@ class inference(trainer):
                 pred_list.append(output[:, -1, :, :, :])
                 target_list.append(target[:, -1, :self.num_prognostic, :, :])
                 idx_list.append(index[:, -1])
+                if ismain() and ((i + 1) % log_every == 0 or i + 1 == n_batches):
+                    elapsed = timeit.default_timer() - pred_start
+                    rate = (i + 1) / max(elapsed, 1e-6)
+                    eta = (n_batches - i - 1) / max(rate, 1e-6)
+                    print(
+                        f"  [{i+1:>5}/{n_batches}] {100*(i+1)/n_batches:5.1f}% "
+                        f"elapsed {elapsed:6.1f}s  rate {rate:5.2f} batch/s  eta {eta:6.1f}s",
+                        flush=True,
+                    )
             pred_end = timeit.default_timer()
             idx = torch.cat(idx_list, dim=0)
             pred = torch.cat(pred_list, dim=0)
@@ -212,7 +224,9 @@ class inference(trainer):
     ):
         """Stream the test set through the model and report per-lead-time
         categorical (F1/POD/FAR/CSI per return period) and continuous
-        (RMSE/MAE/NSE/KGE) metrics on physical-unit river discharge.
+        (RMSE/MAE/NSE/KGE) metrics on physical-unit river discharge for both
+        the model and a persistence baseline (carry-forward of the last
+        observed discharge frame).
         """
         d_idx = self._resolve_discharge_index()
         d_slice = slice(d_idx, d_idx + 1)
@@ -225,28 +239,62 @@ class inference(trainer):
         if n_valid_per_sample == 0:
             raise RuntimeError("Discharge mask has zero valid pixels.")
 
-        # accumulators (float64 for stability under reduction)
-        tp = torch.zeros(steps, n_rp, dtype=torch.int64, device=self.device)
-        fp = torch.zeros_like(tp)
-        fn = torch.zeros_like(tp)
-        tn = torch.zeros_like(tp)
-        sum_p = torch.zeros(steps, dtype=torch.float64, device=self.device)
-        sum_t = torch.zeros_like(sum_p)
-        sum_pp = torch.zeros_like(sum_p)
-        sum_tt = torch.zeros_like(sum_p)
-        sum_pt = torch.zeros_like(sum_p)
-        sum_abs = torch.zeros_like(sum_p)
-        sum_sq = torch.zeros_like(sum_p)
-        n_cells = torch.zeros(steps, dtype=torch.int64, device=self.device)
+        sources = ("model", "persistence")
+
+        def _make_accumulators():
+            return {
+                "tp": torch.zeros(steps, n_rp, dtype=torch.int64, device=self.device),
+                "fp": torch.zeros(steps, n_rp, dtype=torch.int64, device=self.device),
+                "fn": torch.zeros(steps, n_rp, dtype=torch.int64, device=self.device),
+                "tn": torch.zeros(steps, n_rp, dtype=torch.int64, device=self.device),
+                "sum_p": torch.zeros(steps, dtype=torch.float64, device=self.device),
+                "sum_t": torch.zeros(steps, dtype=torch.float64, device=self.device),
+                "sum_pp": torch.zeros(steps, dtype=torch.float64, device=self.device),
+                "sum_tt": torch.zeros(steps, dtype=torch.float64, device=self.device),
+                "sum_pt": torch.zeros(steps, dtype=torch.float64, device=self.device),
+                "sum_abs": torch.zeros(steps, dtype=torch.float64, device=self.device),
+                "sum_sq": torch.zeros(steps, dtype=torch.float64, device=self.device),
+                "n_cells": torch.zeros(steps, dtype=torch.int64, device=self.device),
+            }
+
+        acc = {s: _make_accumulators() for s in sources}
 
         ds_dataset = self.test_dataloader.dataset
         m2 = valid_mask  # (H, W)
         m4 = valid_mask.unsqueeze(0).unsqueeze(0)  # (1, 1, H, W) for broadcasting
 
+        def _accumulate(a, j, pred_phys, tgt_phys):
+            pred_m = pred_phys * m2
+            tgt_m = tgt_phys * m2
+            diff_m = (pred_phys - tgt_phys) * m2
+            a["sum_p"][j] += pred_m.sum(dtype=torch.float64)
+            a["sum_t"][j] += tgt_m.sum(dtype=torch.float64)
+            a["sum_pp"][j] += (pred_m * pred_m).sum(dtype=torch.float64)
+            a["sum_tt"][j] += (tgt_m * tgt_m).sum(dtype=torch.float64)
+            a["sum_pt"][j] += (pred_m * tgt_m).sum(dtype=torch.float64)
+            a["sum_abs"][j] += diff_m.abs().sum(dtype=torch.float64)
+            a["sum_sq"][j] += (diff_m * diff_m).sum(dtype=torch.float64)
+            a["n_cells"][j] += pred_phys.shape[0] * n_valid_per_sample
+
+            pred_ev = pred_phys.unsqueeze(1) >= thresholds.unsqueeze(0)  # (B, n_rp, H, W)
+            tgt_ev = tgt_phys.unsqueeze(1) >= thresholds.unsqueeze(0)
+            a["tp"][j] += (pred_ev & tgt_ev & m4).sum(dim=(0, 2, 3))
+            a["fp"][j] += (pred_ev & ~tgt_ev & m4).sum(dim=(0, 2, 3))
+            a["fn"][j] += (~pred_ev & tgt_ev & m4).sum(dim=(0, 2, 3))
+            a["tn"][j] += (~pred_ev & ~tgt_ev & m4).sum(dim=(0, 2, 3))
+
         eval_start = timeit.default_timer()
+        n_batches = len(self.test_dataloader)
+        log_every = max(1, n_batches // 50)
+        if ismain():
+            print(f"evaluating {n_batches} batches ({steps}-step rollout)...", flush=True)
         with torch.no_grad():
-            for input, target, _ in self.test_dataloader:
+            for bi, (input, target, _) in enumerate(self.test_dataloader):
                 input, target = input.to(self.device), target.to(self.device)
+                # Persistence baseline: last observed discharge frame at time t,
+                # reused as the prediction for every lead.
+                pers_norm = input[:, -1, d_idx : d_idx + 1].clone()  # (B, 1, H, W)
+                pers_phys = ds_dataset._custom_denormalize(pers_norm, d_slice)[:, 0]
                 for j in range(steps):
                     output = self.model(input)  # (B, 1, C, H, W)
                     if self.masks is not None:
@@ -258,32 +306,13 @@ class inference(trainer):
                             output,
                         )
 
-                    # extract discharge channel, denormalize to physical units
                     pred_norm = output[:, 0, d_idx : d_idx + 1]   # (B, 1, H, W)
                     tgt_norm = target[:, j, d_idx : d_idx + 1]    # (B, 1, H, W)
-                    pred_phys = ds_dataset._custom_denormalize(pred_norm, d_slice)[:, 0]  # (B, H, W)
+                    pred_phys = ds_dataset._custom_denormalize(pred_norm, d_slice)[:, 0]
                     tgt_phys = ds_dataset._custom_denormalize(tgt_norm, d_slice)[:, 0]
 
-                    # masked continuous accumulation
-                    pred_m = pred_phys * m2
-                    tgt_m = tgt_phys * m2
-                    diff_m = (pred_phys - tgt_phys) * m2
-                    sum_p[j] += pred_m.sum(dtype=torch.float64)
-                    sum_t[j] += tgt_m.sum(dtype=torch.float64)
-                    sum_pp[j] += (pred_m * pred_m).sum(dtype=torch.float64)
-                    sum_tt[j] += (tgt_m * tgt_m).sum(dtype=torch.float64)
-                    sum_pt[j] += (pred_m * tgt_m).sum(dtype=torch.float64)
-                    sum_abs[j] += diff_m.abs().sum(dtype=torch.float64)
-                    sum_sq[j] += (diff_m * diff_m).sum(dtype=torch.float64)
-                    n_cells[j] += pred_phys.shape[0] * n_valid_per_sample
-
-                    # contingency per return period
-                    pred_ev = pred_phys.unsqueeze(1) >= thresholds.unsqueeze(0)  # (B, n_rp, H, W)
-                    tgt_ev = tgt_phys.unsqueeze(1) >= thresholds.unsqueeze(0)
-                    tp[j] += (pred_ev & tgt_ev & m4).sum(dim=(0, 2, 3))
-                    fp[j] += (pred_ev & ~tgt_ev & m4).sum(dim=(0, 2, 3))
-                    fn[j] += (~pred_ev & tgt_ev & m4).sum(dim=(0, 2, 3))
-                    tn[j] += (~pred_ev & ~tgt_ev & m4).sum(dim=(0, 2, 3))
+                    _accumulate(acc["model"], j, pred_phys, tgt_phys)
+                    _accumulate(acc["persistence"], j, pers_phys, tgt_phys)
 
                     # advance rollout
                     input = torch.cat((input[:, 1:], input[:, 0:1]), dim=1)
@@ -293,63 +322,82 @@ class inference(trainer):
                             :, j, self.num_prognostic :
                         ]
 
+                if ismain() and ((bi + 1) % log_every == 0 or bi + 1 == n_batches):
+                    elapsed = timeit.default_timer() - eval_start
+                    rate = (bi + 1) / max(elapsed, 1e-6)
+                    eta = (n_batches - bi - 1) / max(rate, 1e-6)
+                    print(
+                        f"  [{bi+1:>5}/{n_batches}] {100*(bi+1)/n_batches:5.1f}% "
+                        f"elapsed {elapsed:6.1f}s  rate {rate:5.2f} batch/s  eta {eta:6.1f}s",
+                        flush=True,
+                    )
+
         # reduce across ranks
         if self.conn.isdistributed:
-            for t in (tp, fp, fn, tn, sum_p, sum_t, sum_pp, sum_tt, sum_pt, sum_abs, sum_sq, n_cells):
-                dist.all_reduce(t, op=dist.ReduceOp.SUM)
+            for a in acc.values():
+                for t in a.values():
+                    dist.all_reduce(t, op=dist.ReduceOp.SUM)
 
         eval_end = timeit.default_timer()
 
         if not ismain():
             return None
 
-        # ---- continuous metrics per lead time ----
-        n = n_cells.to(torch.float64).clamp(min=1)
-        mse = sum_sq / n
-        rmse = torch.sqrt(mse)
-        mae = sum_abs / n
-        var_t = (sum_tt - sum_t * sum_t / n) / n
-        nse = 1.0 - sum_sq / (sum_tt - sum_t * sum_t / n).clamp(min=1e-12)
-        mean_p = sum_p / n
-        mean_t = sum_t / n
-        std_p = torch.sqrt((sum_pp - sum_p * sum_p / n).clamp(min=0) / n)
-        std_t = torch.sqrt((sum_tt - sum_t * sum_t / n).clamp(min=0) / n)
-        cov = (sum_pt - sum_p * sum_t / n) / n
-        r = cov / (std_p * std_t).clamp(min=1e-12)
-        alpha = std_p / std_t.clamp(min=1e-12)
-        beta = mean_p / mean_t.clamp(min=1e-12)
-        kge = 1.0 - torch.sqrt(((r - 1) ** 2 + (alpha - 1) ** 2 + (beta - 1) ** 2).clamp(min=0))
+        def _derive_metrics(a):
+            n = a["n_cells"].to(torch.float64).clamp(min=1)
+            rmse = torch.sqrt(a["sum_sq"] / n)
+            mae = a["sum_abs"] / n
+            nse = 1.0 - a["sum_sq"] / (a["sum_tt"] - a["sum_t"] * a["sum_t"] / n).clamp(min=1e-12)
+            mean_p = a["sum_p"] / n
+            mean_t = a["sum_t"] / n
+            std_p = torch.sqrt((a["sum_pp"] - a["sum_p"] * a["sum_p"] / n).clamp(min=0) / n)
+            std_t = torch.sqrt((a["sum_tt"] - a["sum_t"] * a["sum_t"] / n).clamp(min=0) / n)
+            cov = (a["sum_pt"] - a["sum_p"] * a["sum_t"] / n) / n
+            r = cov / (std_p * std_t).clamp(min=1e-12)
+            alpha = std_p / std_t.clamp(min=1e-12)
+            beta = mean_p / mean_t.clamp(min=1e-12)
+            kge = 1.0 - torch.sqrt(((r - 1) ** 2 + (alpha - 1) ** 2 + (beta - 1) ** 2).clamp(min=0))
 
-        # ---- categorical per (lead_time, return_period) ----
-        tp_f = tp.to(torch.float64)
-        fp_f = fp.to(torch.float64)
-        fn_f = fn.to(torch.float64)
-        tn_f = tn.to(torch.float64)
-        denom = lambda x: x.clamp(min=1)
-        precision = tp_f / denom(tp_f + fp_f)
-        recall = tp_f / denom(tp_f + fn_f)            # POD = recall
-        far = fp_f / denom(tp_f + fp_f)
-        f1 = 2 * precision * recall / denom(precision + recall)
-        csi = tp_f / denom(tp_f + fp_f + fn_f)
+            tp_f = a["tp"].to(torch.float64)
+            fp_f = a["fp"].to(torch.float64)
+            fn_f = a["fn"].to(torch.float64)
+            denom = lambda x: x.clamp(min=1)
+            precision = tp_f / denom(tp_f + fp_f)
+            recall = tp_f / denom(tp_f + fn_f)            # POD
+            far = fp_f / denom(tp_f + fp_f)
+            f1 = 2 * precision * recall / denom(precision + recall)
+            csi = tp_f / denom(tp_f + fp_f + fn_f)
+            return {
+                "rmse": rmse, "mae": mae, "nse": nse, "kge": kge,
+                "f1": f1, "pod": recall, "far": far, "csi": csi,
+                "tp": a["tp"], "fp": a["fp"], "fn": a["fn"], "tn": a["tn"],
+            }
+
+        metrics = {s: _derive_metrics(acc[s]) for s in sources}
 
         # ---- print ----
         elapsed = eval_end - eval_start
         print(f"\n=== Evaluation summary (elapsed: {elapsed:.1f}s, valid pixels/sample: {n_valid_per_sample}) ===")
         print("\nContinuous metrics on river discharge (physical units):")
-        print(f"{'lead':>5} {'RMSE':>12} {'MAE':>12} {'NSE':>10} {'KGE':>10}")
-        for j in range(steps):
-            print(f"{j+1:>5} {rmse[j].item():>12.4f} {mae[j].item():>12.4f} {nse[j].item():>10.4f} {kge[j].item():>10.4f}")
+        print(f"{'source':>12} {'lead':>5} {'RMSE':>12} {'MAE':>12} {'NSE':>10} {'KGE':>10}")
+        for s in sources:
+            m = metrics[s]
+            for j in range(steps):
+                print(f"{s:>12} {j+1:>5} {m['rmse'][j].item():>12.4f} {m['mae'][j].item():>12.4f} "
+                      f"{m['nse'][j].item():>10.4f} {m['kge'][j].item():>10.4f}")
 
         print("\nCategorical metrics by return period (pooled over CONUS pixels):")
         for j in range(steps):
             print(f"\n  lead_time = {j+1} day(s)")
-            print(f"  {'RP(yr)':>8} {'F1':>8} {'POD':>8} {'FAR':>8} {'CSI':>8} {'TP':>10} {'FP':>10} {'FN':>10}")
-            for k, rp in enumerate(return_periods):
-                print(
-                    f"  {rp:>8.1f} {f1[j,k].item():>8.4f} {recall[j,k].item():>8.4f} "
-                    f"{far[j,k].item():>8.4f} {csi[j,k].item():>8.4f} "
-                    f"{int(tp[j,k].item()):>10d} {int(fp[j,k].item()):>10d} {int(fn[j,k].item()):>10d}"
-                )
+            print(f"  {'source':>12} {'RP(yr)':>8} {'F1':>8} {'POD':>8} {'FAR':>8} {'CSI':>8} {'TP':>10} {'FP':>10} {'FN':>10}")
+            for s in sources:
+                m = metrics[s]
+                for k, rp in enumerate(return_periods):
+                    print(
+                        f"  {s:>12} {rp:>8.1f} {m['f1'][j,k].item():>8.4f} {m['pod'][j,k].item():>8.4f} "
+                        f"{m['far'][j,k].item():>8.4f} {m['csi'][j,k].item():>8.4f} "
+                        f"{int(m['tp'][j,k].item()):>10d} {int(m['fp'][j,k].item()):>10d} {int(m['fn'][j,k].item()):>10d}"
+                    )
 
         # ---- CSV ----
         if output_path is None:
@@ -357,22 +405,24 @@ class inference(trainer):
         os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
         with open(output_path, "w", newline="") as f:
             w = csv.writer(f)
-            w.writerow(["lead_time", "return_period", "metric", "value"])
-            for j in range(steps):
-                lt = j + 1
-                w.writerow([lt, "", "RMSE", f"{rmse[j].item():.6f}"])
-                w.writerow([lt, "", "MAE", f"{mae[j].item():.6f}"])
-                w.writerow([lt, "", "NSE", f"{nse[j].item():.6f}"])
-                w.writerow([lt, "", "KGE", f"{kge[j].item():.6f}"])
-                for k, rp in enumerate(return_periods):
-                    w.writerow([lt, rp, "F1", f"{f1[j,k].item():.6f}"])
-                    w.writerow([lt, rp, "POD", f"{recall[j,k].item():.6f}"])
-                    w.writerow([lt, rp, "FAR", f"{far[j,k].item():.6f}"])
-                    w.writerow([lt, rp, "CSI", f"{csi[j,k].item():.6f}"])
-                    w.writerow([lt, rp, "TP", int(tp[j,k].item())])
-                    w.writerow([lt, rp, "FP", int(fp[j,k].item())])
-                    w.writerow([lt, rp, "FN", int(fn[j,k].item())])
-                    w.writerow([lt, rp, "TN", int(tn[j,k].item())])
+            w.writerow(["source", "lead_time", "return_period", "metric", "value"])
+            for s in sources:
+                m = metrics[s]
+                for j in range(steps):
+                    lt = j + 1
+                    w.writerow([s, lt, "", "RMSE", f"{m['rmse'][j].item():.6f}"])
+                    w.writerow([s, lt, "", "MAE", f"{m['mae'][j].item():.6f}"])
+                    w.writerow([s, lt, "", "NSE", f"{m['nse'][j].item():.6f}"])
+                    w.writerow([s, lt, "", "KGE", f"{m['kge'][j].item():.6f}"])
+                    for k, rp in enumerate(return_periods):
+                        w.writerow([s, lt, rp, "F1", f"{m['f1'][j,k].item():.6f}"])
+                        w.writerow([s, lt, rp, "POD", f"{m['pod'][j,k].item():.6f}"])
+                        w.writerow([s, lt, rp, "FAR", f"{m['far'][j,k].item():.6f}"])
+                        w.writerow([s, lt, rp, "CSI", f"{m['csi'][j,k].item():.6f}"])
+                        w.writerow([s, lt, rp, "TP", int(m['tp'][j,k].item())])
+                        w.writerow([s, lt, rp, "FP", int(m['fp'][j,k].item())])
+                        w.writerow([s, lt, rp, "FN", int(m['fn'][j,k].item())])
+                        w.writerow([s, lt, rp, "TN", int(m['tn'][j,k].item())])
         print(f"\nsaved evaluation metrics to {output_path}")
         return output_path
 
@@ -381,7 +431,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--yaml_config", default="./config/singlestep.yaml", type=str)
     parser.add_argument("--evaluate", action="store_true",
-                        help="Run threshold-based + continuous evaluation instead of saving predictions.")
+                        help="Run threshold-based + continuous evaluation (model and persistence baseline) "
+                             "instead of saving predictions.")
     parser.add_argument("--predict_and_evaluate", action="store_true",
                         help="Save the predictions NetCDF and then run the evaluation.")
     args = parser.parse_args()

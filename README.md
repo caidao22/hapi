@@ -1,10 +1,10 @@
-# Swin-Flood
+# Hapi
 
 A Swin Transformer V2 model for gridded hydrological forecasting. The current codebase supports metadata-first variable schemas, role-aware inputs (prognostic / forcing / static), role-aware patch embedding, and checkpoint remapping under variable-set evolution.
 
 ## Overview
 
-Swin-Flood adapts the [Swin Transformer V2](https://arxiv.org/abs/2111.09883) architecture for gridded hydrological forecasting. Given a short history of input fields (e.g., river discharge, precipitation, soil moisture, temperature, and static terrain features), the model predicts the next time step for all prognostic variables. Multi-step forecasts are produced by feeding predictions back as inputs autoregressively.
+Hapi adapts the [Swin Transformer V2](https://arxiv.org/abs/2111.09883) architecture for gridded hydrological forecasting. Given a short history of input fields (e.g., river discharge, precipitation, soil moisture, temperature, and static terrain features), the model predicts the next time step for all prognostic variables. Multi-step forecasts are produced by feeding predictions back as inputs autoregressively.
 
 Key features:
 - **Metadata-first variable schema**: configs define variables with explicit roles, normalization, and optional per-target loss metadata
@@ -40,7 +40,7 @@ Key features:
 ```bash
 # Clone the repository
 git clone <repo-url>
-cd swin-flood
+cd hapi
 
 # Create environment (option A: pip)
 python -m venv .venv

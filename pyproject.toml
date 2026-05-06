@@ -1,7 +1,7 @@
 [project]
-name = "swin-flood"
+name = "hapi"
 version = "0.1.0"
-description = "A swin-transformer model for flood forecasting"
+description = "Hapi: a swin-transformer model for flood forecasting"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
