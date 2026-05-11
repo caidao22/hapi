@@ -135,6 +135,14 @@ Mask and normalization-stat caches are keyed by variable names only. If variable
 - `uncertainty_loss`: learnable log-variance per variable (Gaussian for MSE, Laplacian for MAE)
 - Prior weights scale the entire per-variable term (data + regularizer), preserving the learned variance equilibrium
 
+`build_bsp_loss()` returns an optional Binned Spectral Power loss module (arXiv:2502.00472) that is added to the primary loss at the final rollout step during fine-tuning. Gated on `fine_tune: true` and `bsp_loss_weight > 0`. Config keys (top-level):
+- `bsp_loss_weight`: μ, coefficient applied to BSP term (0 disables)
+- `bsp_n_bins`: number of linear isotropic-|k| bins (default 32)
+- `bsp_lambda_mode`: `ones` or `k2` for high-frequency emphasis (default `ones`)
+- `bsp_eps`: numerical stabilizer in the energy ratio (default 1e-8)
+
+The CONUS prognostic mask is applied in physical space before the 2D FFT, and BSP is averaged over channels weighted by `prior_weights` so it composes with the existing per-variable loss. Only the gradient-bearing final step contributes — intermediate detached steps are skipped (no extra forward cost).
+
 ### Distributed (distributed.py)
 - Auto-detects SLURM, torchrun, or JSM environment variables
 - Falls back to single-GPU silently if distributed init fails

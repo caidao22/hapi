@@ -36,7 +36,7 @@ from distributed import (
 from torch.nn.modules.utils import consume_prefix_in_state_dict_if_present
 
 from models.swin_transformer_v2 import SwinTransformerV2
-from loss import build_loss, PerceptualLoss
+from loss import build_loss, PerceptualLoss, build_bsp_loss
 
 torch.set_float32_matmul_precision("high")
 torch.backends.cudnn.allow_tf32 = True
@@ -558,6 +558,24 @@ class trainer:
             # Freeze uncertainty weights during finetuning: forces the model to
             # reduce multi-step rollout error rather than inflating σ² to absorb it
             self.loss_params.requires_grad_(False)
+        # Optional Binned Spectral Power loss for fine-tuning (arXiv:2502.00472).
+        # Mask is applied in physical space before the FFT so the spectrum
+        # reflects the in-domain field.
+        self.bsp_module, self.bsp_weight = build_bsp_loss(
+            config, self.device, mask=self._masks_prognostic
+        )
+        if self.bsp_module is not None:
+            pw = config.get("prior_weights")
+            self._bsp_var_weight = (
+                torch.tensor(pw[:self.num_prognostic], device=self.device)
+                if pw else torch.ones(self.num_prognostic, device=self.device)
+            )
+            if ismain():
+                print(
+                    f"[bsp] enabled  weight={self.bsp_weight}  n_bins={self.bsp_module.n_bins}  "
+                    f"lambda_mode={config.get('bsp_lambda_mode', 'ones')}",
+                    flush=True,
+                )
         # Precompute denoising thresholds for vectorized application
         self._denoise_mask = None
         ds = self.train_dataloader.dataset
@@ -983,6 +1001,24 @@ class trainer:
                             (input[:, :-1], target[:, j : j + 1, :self.num_prognostic]), dim=1
                         )
                         loss = loss + self.ploss_model(input, input_target) * self.config["perceptual_loss"]
+                    if self.bsp_module is not None:
+                        bsp_per_var = self.bsp_module(
+                            output, target[:, j : j + 1, :self.num_prognostic]
+                        )
+                        bsp_term = (self._bsp_var_weight * bsp_per_var).mean()
+                        if i == 0 and ismain():
+                            base = loss.detach().item()
+                            bsp_raw = bsp_term.detach().item()
+                            bsp_scaled = self.bsp_weight * bsp_raw
+                            print(
+                                f"[bsp diag] epoch first batch  "
+                                f"{self.config['loss']}={base:.4e}  "
+                                f"bsp_raw={bsp_raw:.4e}  "
+                                f"bsp_scaled={bsp_scaled:.4e}  "
+                                f"ratio={bsp_scaled/max(base,1e-12):.3f}",
+                                flush=True,
+                            )
+                        loss = loss + self.bsp_weight * bsp_term
                 else:
                     # Detach to stop gradients — frees the intermediate graph
                     output = output.detach()
