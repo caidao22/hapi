@@ -1,0 +1,32 @@
+# Python/runtime caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local environments and editor state
+.venv/
+.python-version
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Experiment tracking and scheduler output
+wandb/
+job_logs*/
+sf-*.o*
+*.log
+
+# Generated model/data/output artifacts
+*.nc
+*.png
+*.webp
+*.csv
+*.pickle
+*.tar.xz
+*.pt
+*.pth
+*.ckpt
+*.zarr/
