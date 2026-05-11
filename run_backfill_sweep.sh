@@ -7,7 +7,7 @@
 
 USERNAME="hongzhang"
 JOB_SCRIPT="scripts/run_lcrc_sweep.sh"
-JOB_NAME="swin-flood-swe"
+JOB_NAME="hapi-swe"
 
 SWEEP_ID="${1:-}"
 if [ -z "$SWEEP_ID" ]; then

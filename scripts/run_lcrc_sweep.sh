@@ -1,5 +1,5 @@
 #!/bin/bash --login
-#PBS -N swin-flood-sweep
+#PBS -N hapi-sweep
 #PBS -A generative_hydrology
 #PBS -l select=1:ngpus=8
 #PBS -j oe

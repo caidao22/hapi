@@ -1,7 +1,7 @@
 #!/bin/bash --login
-#PBS -N swin-flood
+#PBS -N hapi
 #PBS -A generative_hydrology
-#PBS -l select=1:ngpus=8
+#PBS -l select=2:ngpus=8
 #PBS -j oe
 #PBS -l walltime=4:00:00
 #PBS -q backfill

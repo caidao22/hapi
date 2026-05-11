@@ -77,7 +77,7 @@ parameters:
   embed_dim: 192
   window_size: 8
   depths: '1 2 4'
-  epochs: 2000
+  epochs: 4000
   warmup_epochs: 2
   weight_decay: 1e-8 # unused
   base_lr: 5e-04
