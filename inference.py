@@ -1,5 +1,4 @@
 import torch
-import torch.nn as nn
 import torch.distributed as dist
 import timeit
 import csv
@@ -12,6 +11,78 @@ from config_utils import load_yaml_config, normalize_variable_config, parse_spli
 
 DEFAULT_RETURN_PERIODS = (1.5, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0)
 DEFAULT_THRESHOLD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+DEFAULT_GLOFAS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "glofas_forcast")
+GLOFAS_LEADS_H = (24, 48, 72)
+
+
+def _load_glofas_forecasts(glofas_dir, lat, lon):
+    """Load all GloFAS control forecasts in ``glofas_dir`` for the leads in
+    ``GLOFAS_LEADS_H`` and snap them to the model grid.
+
+    Files are named ``glofas_forecast_{YYYYMM}_lt{24|48|72}.grib`` (see
+    ``glofas_forcast/download_glofas_forecast.py``). Each file holds one
+    calendar month of init dates at one lead. Returns ``(init_dates,
+    forecasts)`` where ``init_dates`` is ``(T_init,) datetime64[ns]`` and
+    ``forecasts`` is ``(T_init, len(GLOFAS_LEADS_H), H, W) float32`` in m^3/s.
+    Returns ``None`` if no files are found for any lead.
+    """
+    import glob
+    import xarray as xr
+
+    per_lead = []
+    for lt in GLOFAS_LEADS_H:
+        paths = sorted(glob.glob(os.path.join(glofas_dir, f"glofas_forecast_*_lt{lt}.grib")))
+        if not paths:
+            return None
+        monthly = []
+        for path in paths:
+            ds = xr.open_dataset(path, engine="cfgrib", backend_kwargs={"indexpath": ""})
+            var_name = "dis24" if "dis24" in ds.data_vars else next(iter(ds.data_vars))
+            # Reconcile longitude conventions: GloFAS GRIB is typically 0..360
+            # while the model grid is -180..180. Without this, sel(...) with
+            # tolerance=0.01 raises KeyError ~360° off.
+            ds_lon = np.asarray(ds["longitude"].values)
+            lon_q = np.asarray(lon, dtype=np.float64)
+            ds_is_0_360 = float(ds_lon.max()) > 180.0
+            lon_is_0_360 = float(lon_q.max()) > 180.0
+            if ds_is_0_360 and not lon_is_0_360:
+                # model -180..180 -> 0..360
+                lon_q = np.where(lon_q < 0.0, lon_q + 360.0, lon_q)
+            elif not ds_is_0_360 and lon_is_0_360:
+                # model 0..360 -> -180..180
+                lon_q = np.where(lon_q > 180.0, lon_q - 360.0, lon_q)
+            sub = ds[var_name].sel(
+                latitude=xr.DataArray(lat, dims="lat"),
+                longitude=xr.DataArray(lon_q, dims="lon"),
+                method="nearest",
+                tolerance=0.01,
+            )
+            arr = np.asarray(sub.values, dtype=np.float32)
+            # GloFAS uses NaN as the off-river / out-of-basin fill (oceans,
+            # interior dry land). Replace with 0.0 so masked accumulation
+            # works — `pred * mask` does NOT sanitize NaN (NaN * 0 = NaN),
+            # which silently turns RMSE/MAE/NSE/KGE into NaN downstream.
+            arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+            if arr.ndim == 2:
+                arr = arr[None]
+            init_times = np.atleast_1d(np.asarray(ds["time"].values, dtype="datetime64[ns]"))
+            ds.close()
+            if arr.shape[0] != init_times.shape[0]:
+                raise ValueError(
+                    f"{path}: data T={arr.shape[0]} but time coord len={init_times.shape[0]}"
+                )
+            monthly.append((init_times, arr))
+        all_dates = np.concatenate([m[0] for m in monthly])
+        all_arrs = np.concatenate([m[1] for m in monthly], axis=0)
+        order = np.argsort(all_dates)
+        per_lead.append((all_dates[order], all_arrs[order]))
+
+    base_dates = per_lead[0][0]
+    for d, _ in per_lead[1:]:
+        if not np.array_equal(d, base_dates):
+            raise ValueError("GloFAS lead files have mismatched init dates.")
+    forecasts = np.stack([p[1] for p in per_lead], axis=1)  # (T_init, n_leads, H, W)
+    return base_dates, forecasts
 
 # from swin_transformer_v2 import SwinTransformerV2
 from dataloader import get_test_dataloader
@@ -221,7 +292,11 @@ class inference(trainer):
         output_path=None,
         return_periods=DEFAULT_RETURN_PERIODS,
         threshold_dir=DEFAULT_THRESHOLD_DIR,
+        glofas_dir=DEFAULT_GLOFAS_DIR,
+        daily_output_path=None,
     ):
+        """``daily_output_path`` defaults to ``daily_discharge.nc`` next to the
+        metrics CSV. Per-day arrays are always written."""
         """Stream the test set through the model and report per-lead-time
         categorical (F1/POD/FAR/CSI per return period) and continuous
         (RMSE/MAE/NSE/KGE) metrics on physical-unit river discharge for both
@@ -234,12 +309,50 @@ class inference(trainer):
         n_rp = len(return_periods)
 
         thresholds = self._load_flood_thresholds(return_periods, threshold_dir)  # (n_rp, H, W)
-        valid_mask = self.masks[d_idx].bool()  # (H, W)
+        # Evaluate over the per-channel discharge mask (`np.any(arr != 0)`
+        # over the dataset). On CONUS this is a strict subset of GloFAS's
+        # mask_valid; the difference is always-zero pixels that contribute
+        # only TN to F1 but inflate denominators on RMSE/MAE/NSE.
+        valid_mask = self.masks[d_idx].bool()
         n_valid_per_sample = int(valid_mask.sum().item())
         if n_valid_per_sample == 0:
             raise RuntimeError("Discharge mask has zero valid pixels.")
+        if ismain():
+            print(f"  evaluation mask: valid_pixels={n_valid_per_sample}",
+                  flush=True)
 
-        sources = ("model", "persistence")
+        # Auto-detect GloFAS control forecasts. If GRIB files are present, add
+        # them as a third source aligned by init date to the dataset's frame
+        # at index `target_idx[:, 0] - dt` (i.e., the date of input[:, -1]).
+        glofas_arr_np = None
+        glofas_idx_for_ds_t = None
+        n_glofas_leads = 0
+        if os.path.isdir(glofas_dir):
+            try:
+                loaded = _load_glofas_forecasts(glofas_dir, self.lat, self.lon)
+            except Exception as e:
+                if ismain():
+                    print(f"  [glofas] skipping ({type(e).__name__}: {e})", flush=True)
+                loaded = None
+            if loaded is not None:
+                glofas_dates, glofas_arr_np = loaded
+                n_glofas_leads = glofas_arr_np.shape[1]
+                ds_dates = self.test_dataloader.dataset.dates
+                ds_dates_d = ds_dates.astype("datetime64[D]")
+                glofas_dates_d = glofas_dates.astype("datetime64[D]")
+                date_to_g_idx = {d: i for i, d in enumerate(glofas_dates_d)}
+                glofas_idx_for_ds_t = np.array(
+                    [date_to_g_idx.get(d, -1) for d in ds_dates_d], dtype=np.int64
+                )
+                n_matched = int((glofas_idx_for_ds_t >= 0).sum())
+                if ismain():
+                    print(
+                        f"  [glofas] loaded {len(glofas_dates)} init dates, "
+                        f"{n_glofas_leads} leads ({list(GLOFAS_LEADS_H[:n_glofas_leads])}h); "
+                        f"{n_matched}/{len(ds_dates)} dataset frames covered",
+                        flush=True,
+                    )
+        sources = ("model", "persistence") + (("glofas",) if glofas_arr_np is not None else ())
 
         def _make_accumulators():
             return {
@@ -283,18 +396,49 @@ class inference(trainer):
             a["fn"][j] += (~pred_ev & tgt_ev & m4).sum(dim=(0, 2, 3))
             a["tn"][j] += (~pred_ev & ~tgt_ev & m4).sum(dim=(0, 2, 3))
 
+        # Per-day arrays (rank-local, moved to CPU per batch to bound GPU mem).
+        # daily[s]["idx"] is a list of (n_local,) int64 dataset indices identifying
+        # the valid date of each row in daily[s]["arr"] (n_local, H, W) float32.
+        # GloFAS only emits rows for the leads it covers.
+        daily = {s: {"idx": [], "arr": []} for s in (sources + ("target",))}
+
         eval_start = timeit.default_timer()
         n_batches = len(self.test_dataloader)
         log_every = max(1, n_batches // 50)
         if ismain():
             print(f"evaluating {n_batches} batches ({steps}-step rollout)...", flush=True)
+            print(f"  valid_pixels_per_sample = {n_valid_per_sample}  "
+                  f"(grid = {valid_mask.shape[0]}x{valid_mask.shape[1]} = "
+                  f"{valid_mask.numel()} cells)", flush=True)
+        dt_dataset = ds_dataset.dt
         with torch.no_grad():
-            for bi, (input, target, _) in enumerate(self.test_dataloader):
+            for bi, (input, target, target_idx) in enumerate(self.test_dataloader):
                 input, target = input.to(self.device), target.to(self.device)
                 # Persistence baseline: last observed discharge frame at time t,
                 # reused as the prediction for every lead.
                 pers_norm = input[:, -1, d_idx : d_idx + 1].clone()  # (B, 1, H, W)
                 pers_phys = ds_dataset._custom_denormalize(pers_norm, d_slice)[:, 0]
+
+                # GloFAS lookup: align by init date = date of input[:, -1].
+                glofas_phys_per_lead = None
+                if glofas_arr_np is not None:
+                    init_idx_np = (target_idx[:, 0].cpu().numpy() - dt_dataset).astype(np.int64)
+                    g_idx = glofas_idx_for_ds_t[init_idx_np]  # (B,) -1 if unmatched
+                    if (g_idx >= 0).all():
+                        # (B, n_leads, H, W) -> per-lead (B, H, W) on device
+                        glofas_b = glofas_arr_np[g_idx]
+                        glofas_phys_per_lead = torch.from_numpy(glofas_b).to(self.device)
+                if bi == 0 and ismain():
+                    pp_valid = pers_phys[:, valid_mask]   # (B, n_valid)
+                    pp_zero_frac = (pp_valid == 0).float().mean().item()
+                    print(
+                        "  [batch 0] pers_phys (within mask): "
+                        f"mean={pp_valid.mean().item():.4g}  "
+                        f"median={pp_valid.median().item():.4g}  "
+                        f"max={pp_valid.max().item():.4g}  "
+                        f"zero_frac={pp_zero_frac:.3f}",
+                        flush=True,
+                    )
                 for j in range(steps):
                     output = self.model(input)  # (B, 1, C, H, W)
                     if self.masks is not None:
@@ -311,8 +455,92 @@ class inference(trainer):
                     pred_phys = ds_dataset._custom_denormalize(pred_norm, d_slice)[:, 0]
                     tgt_phys = ds_dataset._custom_denormalize(tgt_norm, d_slice)[:, 0]
 
+                    if bi == 0 and ismain():
+                        tg_valid = tgt_phys[:, valid_mask]
+                        pr_valid = pred_phys[:, valid_mask]
+                        print(
+                            f"  [batch 0, lead {j+1}] "
+                            f"tgt_phys: mean={tg_valid.mean().item():.4g} "
+                            f"median={tg_valid.median().item():.4g} "
+                            f"max={tg_valid.max().item():.4g}  | "
+                            f"pred_phys: mean={pr_valid.mean().item():.4g} "
+                            f"median={pr_valid.median().item():.4g} "
+                            f"max={pr_valid.max().item():.4g}",
+                            flush=True,
+                        )
+
                     _accumulate(acc["model"], j, pred_phys, tgt_phys)
                     _accumulate(acc["persistence"], j, pers_phys, tgt_phys)
+                    valid_idx_j = target_idx[:, j].cpu().numpy().astype(np.int64)
+                    daily["model"]["idx"].append(valid_idx_j)
+                    daily["model"]["arr"].append(pred_phys.detach().cpu().numpy().astype(np.float32))
+                    daily["persistence"]["idx"].append(valid_idx_j)
+                    daily["persistence"]["arr"].append(pers_phys.detach().cpu().numpy().astype(np.float32))
+                    daily["target"]["idx"].append(valid_idx_j)
+                    daily["target"]["arr"].append(tgt_phys.detach().cpu().numpy().astype(np.float32))
+                    if glofas_phys_per_lead is not None and j < n_glofas_leads:
+                        gph = glofas_phys_per_lead[:, j]
+                        if bi == 0 and ismain():
+                            gv = gph[:, valid_mask]
+                            tg = tgt_phys[:, valid_mask]
+                            thr2d = thresholds[0]                         # (H, W)
+                            thr = thr2d[valid_mask]                       # (n_valid,)
+                            # Broadcast threshold across batch via the 2D form
+                            # so the on-grid (h, w) lookups below stay aligned.
+                            tgt_ev_v = (tg >= thr).bool()                 # (B, n_valid)
+                            gph_ev_v = (gv >= thr).bool()
+                            tp_v = (tgt_ev_v & gph_ev_v).sum().item()
+                            fn_v = (tgt_ev_v & ~gph_ev_v).sum().item()
+                            fp_v = (~tgt_ev_v & gph_ev_v).sum().item()
+                            # Top-5 target cells, unraveled back to (batch, h, w)
+                            # so we can probe gph and the source numpy array at
+                            # the same physical position.
+                            tgt2d = tgt_phys                              # (B, H, W)
+                            B_, H_, W_ = tgt2d.shape
+                            flat_idx = (tgt2d * valid_mask).reshape(-1).topk(5).indices
+                            b_idx = (flat_idx // (H_ * W_)).cpu().numpy()
+                            hw_flat = (flat_idx % (H_ * W_)).cpu().numpy()
+                            h_idx = hw_flat // W_
+                            w_idx = hw_flat % W_
+                            probes = []
+                            for b_, h_, w_ in zip(b_idx, h_idx, w_idx):
+                                t_v = tgt2d[b_, h_, w_].item()
+                                g_v = gph[b_, h_, w_].item()
+                                src_v = float(glofas_arr_np[g_idx[b_], j, h_, w_])
+                                thr_v = thr2d[h_, w_].item()
+                                probes.append(
+                                    f"(b={b_},h={h_},w={w_}) tgt={t_v:.1f} "
+                                    f"gph={g_v:.1f} src={src_v:.1f} thr={thr_v:.1f}"
+                                )
+                            # Where does GloFAS think the discharge mass is?
+                            gflat = (gph * valid_mask).reshape(-1).topk(5).indices
+                            g_b = (gflat // (H_ * W_)).cpu().numpy()
+                            g_hw = (gflat % (H_ * W_)).cpu().numpy()
+                            g_h = g_hw // W_
+                            g_w = g_hw % W_
+                            g_probes = []
+                            for b_, h_, w_ in zip(g_b, g_h, g_w):
+                                g_probes.append(
+                                    f"(b={b_},h={h_},w={w_}) gph={gph[b_,h_,w_].item():.1f} "
+                                    f"tgt={tgt2d[b_,h_,w_].item():.1f}"
+                                )
+                            print(
+                                f"  [batch 0, lead {j+1}] glofas vs target (within mask):\n"
+                                f"    glofas: mean={gv.mean().item():.4g} med={gv.median().item():.4g} max={gv.max().item():.4g} zero%={float((gv==0).float().mean().item())*100:.1f}\n"
+                                f"    target: mean={tg.mean().item():.4g} med={tg.median().item():.4g} max={tg.max().item():.4g} zero%={float((tg==0).float().mean().item())*100:.1f}\n"
+                                f"    thresh@RP1.5: mean={thr.mean().item():.4g} med={thr.median().item():.4g} finite%={float(thr.isfinite().float().mean().item())*100:.1f}\n"
+                                f"    g_idx[:8]={g_idx[:min(8, len(g_idx))].tolist()}  "
+                                f"init_idx[:8]={init_idx_np[:min(8, len(init_idx_np))].tolist()}\n"
+                                f"    top-5 tgt cells:\n      "
+                                + "\n      ".join(probes) + "\n"
+                                f"    top-5 gph cells:\n      "
+                                + "\n      ".join(g_probes) + "\n"
+                                f"    cell-level events: tgt_ev={int(tgt_ev_v.sum().item())} gfs_ev={int(gph_ev_v.sum().item())} TP={tp_v} FN={fn_v} FP={fp_v}",
+                                flush=True,
+                            )
+                        _accumulate(acc["glofas"], j, gph, tgt_phys)
+                        daily["glofas"]["idx"].append(valid_idx_j)
+                        daily["glofas"]["arr"].append(gph.detach().cpu().numpy().astype(np.float32))
 
                     # advance rollout
                     input = torch.cat((input[:, 1:], input[:, 0:1]), dim=1)
@@ -337,6 +565,28 @@ class inference(trainer):
             for a in acc.values():
                 for t in a.values():
                     dist.all_reduce(t, op=dist.ReduceOp.SUM)
+
+        # Gather per-day arrays across ranks BEFORE the rank-0-only return
+        # below — all_gather_varlen is a collective and would hang otherwise.
+        # Pieces stay on host RAM; rank 0 sorts/dedupes/writes after the
+        # metrics block.
+        daily_gathered = {}
+        for s, d in daily.items():
+            if not d["idx"]:
+                continue
+            idx_local = torch.from_numpy(np.concatenate(d["idx"])).to(self.device)
+            arr_local = torch.from_numpy(np.concatenate(d["arr"], axis=0)).to(self.device)
+            if self.conn.isdistributed:
+                idx_pieces = all_gather_varlen(idx_local, device=self.device)
+                arr_pieces = all_gather_varlen(arr_local, device=self.device)
+                idx_all = torch.cat(idx_pieces).cpu().numpy()
+                arr_all = torch.cat(arr_pieces).cpu().numpy()
+            else:
+                idx_all = idx_local.cpu().numpy()
+                arr_all = arr_local.cpu().numpy()
+            daily_gathered[s] = (idx_all, arr_all)
+        # Free the rank-local refs now that pieces have been gathered.
+        daily = None
 
         eval_end = timeit.default_timer()
 
@@ -365,7 +615,7 @@ class inference(trainer):
             precision = tp_f / denom(tp_f + fp_f)
             recall = tp_f / denom(tp_f + fn_f)            # POD
             far = fp_f / denom(tp_f + fp_f)
-            f1 = 2 * precision * recall / denom(precision + recall)
+            f1 = 2 * precision * recall / (precision + recall).clamp(min=1e-12)
             csi = tp_f / denom(tp_f + fp_f + fn_f)
             return {
                 "rmse": rmse, "mae": mae, "nse": nse, "kge": kge,
@@ -380,9 +630,14 @@ class inference(trainer):
         print(f"\n=== Evaluation summary (elapsed: {elapsed:.1f}s, valid pixels/sample: {n_valid_per_sample}) ===")
         print("\nContinuous metrics on river discharge (physical units):")
         print(f"{'source':>12} {'lead':>5} {'RMSE':>12} {'MAE':>12} {'NSE':>10} {'KGE':>10}")
+        # `acc[s]["n_cells"][j] == 0` means source s has no data at lead j+1
+        # (e.g., GloFAS has only 24/48/72h leads). Skip those rows everywhere.
+        has_data = {s: [int(acc[s]["n_cells"][j].item()) > 0 for j in range(steps)] for s in sources}
         for s in sources:
             m = metrics[s]
             for j in range(steps):
+                if not has_data[s][j]:
+                    continue
                 print(f"{s:>12} {j+1:>5} {m['rmse'][j].item():>12.4f} {m['mae'][j].item():>12.4f} "
                       f"{m['nse'][j].item():>10.4f} {m['kge'][j].item():>10.4f}")
 
@@ -391,6 +646,8 @@ class inference(trainer):
             print(f"\n  lead_time = {j+1} day(s)")
             print(f"  {'source':>12} {'RP(yr)':>8} {'F1':>8} {'POD':>8} {'FAR':>8} {'CSI':>8} {'TP':>10} {'FP':>10} {'FN':>10}")
             for s in sources:
+                if not has_data[s][j]:
+                    continue
                 m = metrics[s]
                 for k, rp in enumerate(return_periods):
                     print(
@@ -398,6 +655,49 @@ class inference(trainer):
                         f"{m['far'][j,k].item():>8.4f} {m['csi'][j,k].item():>8.4f} "
                         f"{int(m['tp'][j,k].item()):>10d} {int(m['fp'][j,k].item()):>10d} {int(m['fn'][j,k].item()):>10d}"
                     )
+
+        # ---- per-day NetCDF ----
+        # Sort by valid date and dedupe sampler-padded duplicates
+        # (DistributedSampler pads dataset length up to a multiple of
+        # world_size by repeating early indices). Write one TIME entry per
+        # unique valid date; sources missing for a given date are NaN.
+        ds_dates = self.test_dataloader.dataset.dates
+        H_full, W_full = self.lat.shape[0], self.lon.shape[0]
+        daily_arrays = {}
+        for s, (idx_all, arr_all) in daily_gathered.items():
+            order = np.argsort(idx_all, kind="stable")
+            idx_all = idx_all[order]
+            arr_all = arr_all[order]
+            keep = np.concatenate(([True], idx_all[1:] != idx_all[:-1]))
+            daily_arrays[s] = (idx_all[keep], arr_all[keep])
+
+        if daily_arrays:
+            all_idx = sorted(set().union(*[set(v[0].tolist()) for v in daily_arrays.values()]))
+            all_idx_np = np.array(all_idx, dtype=np.int64)
+            T = len(all_idx_np)
+            data_vars = {}
+            for s, (idx_s, arr_s) in daily_arrays.items():
+                full = np.full((T, H_full, W_full), np.nan, dtype=np.float32)
+                pos = np.searchsorted(all_idx_np, idx_s)
+                full[pos] = arr_s
+                data_vars[f"{s}_discharge"] = (("TIME", "LAT", "LON"), full)
+            dates_out = ds_dates[all_idx_np]
+            ds_daily = xr.Dataset(
+                data_vars=data_vars,
+                coords={"TIME": dates_out, "LAT": self.lat, "LON": self.lon},
+            )
+            if daily_output_path is None:
+                daily_output_path = os.path.join(
+                    self.config.get("outdir", "."), "daily_discharge.nc"
+                )
+            os.makedirs(os.path.dirname(daily_output_path) or ".", exist_ok=True)
+            encoding = {
+                v: {"zlib": True, "complevel": 4, "_FillValue": np.float32(np.nan)}
+                for v in ds_daily.data_vars
+            }
+            ds_daily.to_netcdf(daily_output_path, encoding=encoding)
+            print(f"saved per-day discharge to {daily_output_path}  "
+                  f"(T={T} days, sources={list(daily_arrays.keys())})")
 
         # ---- CSV ----
         if output_path is None:
@@ -409,6 +709,8 @@ class inference(trainer):
             for s in sources:
                 m = metrics[s]
                 for j in range(steps):
+                    if not has_data[s][j]:
+                        continue
                     lt = j + 1
                     w.writerow([s, lt, "", "RMSE", f"{m['rmse'][j].item():.6f}"])
                     w.writerow([s, lt, "", "MAE", f"{m['mae'][j].item():.6f}"])
