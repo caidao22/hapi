@@ -167,12 +167,19 @@ def load_input_data(
                 src_file = _file_for(inputdir, var, tag, file_label)
                 dst_file = _file_for(mmapdir, var, tag, file_label)
                 if not os.path.exists(dst_file):
-                    shutil.copy(src_file, dst_file)
+                    shutil.copy2(src_file, dst_file)
                 else:
-                    src_size = os.path.getsize(src_file)
-                    dst_size = os.path.getsize(dst_file)
-                    if dst_size != src_size:
-                        shutil.copy(src_file, dst_file)
+                    # Size-only is not enough: different datasets (e.g. 5km vs
+                    # conus_5km) produce identically-shaped arrays whose stale
+                    # cache copy would silently shadow the true source. Also
+                    # check mtime so re-preprocessing the source forces a copy.
+                    src_stat = os.stat(src_file)
+                    dst_stat = os.stat(dst_file)
+                    if (
+                        dst_stat.st_size != src_stat.st_size
+                        or dst_stat.st_mtime < src_stat.st_mtime
+                    ):
+                        shutil.copy2(src_file, dst_file)
         # all_reduce as a workaround — barrier() alone is unreliable here.
         all_reduce_scalar(0, device)
         barrier(device)
