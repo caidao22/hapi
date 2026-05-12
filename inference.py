@@ -10,7 +10,6 @@ import xarray as xr
 from config_utils import load_yaml_config, normalize_variable_config, parse_splits, validate_variable_config
 
 DEFAULT_RETURN_PERIODS = (1.5, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0)
-DEFAULT_THRESHOLD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 DEFAULT_GLOFAS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "glofas_forcast")
 GLOFAS_LEADS_H = (24, 48, 72)
 
@@ -291,12 +290,17 @@ class inference(trainer):
         self,
         output_path=None,
         return_periods=DEFAULT_RETURN_PERIODS,
-        threshold_dir=DEFAULT_THRESHOLD_DIR,
+        threshold_dir=None,
         glofas_dir=DEFAULT_GLOFAS_DIR,
         daily_output_path=None,
     ):
-        """``daily_output_path`` defaults to ``daily_discharge.nc`` next to the
-        metrics CSV. Per-day arrays are always written."""
+        """``threshold_dir`` defaults to ``config['inputdir']`` so the flood
+        threshold NetCDFs come from the same dataset folder as the input
+        arrays (and are aligned to that grid). ``daily_output_path`` defaults
+        to ``daily_discharge.nc`` next to the metrics CSV. Per-day arrays
+        are always written."""
+        if threshold_dir is None:
+            threshold_dir = self.config["inputdir"]
         """Stream the test set through the model and report per-lead-time
         categorical (F1/POD/FAR/CSI per return period) and continuous
         (RMSE/MAE/NSE/KGE) metrics on physical-unit river discharge for both
