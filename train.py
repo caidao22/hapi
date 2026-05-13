@@ -1109,6 +1109,12 @@ class trainer:
         steps = self.config["steps"]
         denorm = self.val_dataloader.dataset._custom_denormalize
         prognostic_channels = self.val_dataloader.dataset._prognostic_channels
+        # Without this, DropPath / Dropout stay active and the reported
+        # val_discharge_rmse diverges from inference.py (which runs in
+        # eval mode). On apr12_small_v2 the train-mode value was ~32 vs
+        # ~27 in eval mode on the same 2023 data.
+        was_training = self.model.training
+        self.model.eval()
         with torch.no_grad():
             for i, (input, target, _) in enumerate(self.val_dataloader):
                 val_start = timeit.default_timer()
@@ -1176,6 +1182,8 @@ class trainer:
                         "  [%5d/%*d]  val_loss: %.2e"
                         % (epoch + 1, step_w, i + 1, loss.item())
                     )
+        if was_training:
+            self.model.train()
         # Weight by batch size so each sample contributes equally
         # (accounts for a potentially smaller final batch)
         n = np.array(val_n)
@@ -1216,7 +1224,11 @@ class trainer:
             weight_decay=self.config["parameters"]["weight_decay"],
             fused=True,
         )
+        torch.cuda.reset_peak_memory_stats()
         _, _ = self.train_one_epoch(0)
+        peak = torch.cuda.max_memory_allocated() / 1024**3
+        reserved = torch.cuda.max_memory_reserved() / 1024**3
+        print(f"peak GPU memory: allocated={peak:.2f} GB, reserved={reserved:.2f} GB", flush=True)
         torch.cuda.memory._dump_snapshot(f"memory_prof.pickle")
         torch.cuda.memory._record_memory_history(enabled=None)
 
@@ -1250,3 +1262,4 @@ if __name__ == "__main__":
         config["splits"]["val_range"] = [val_start, val_end]
         config["splits"]["test_range"] = [test_start, test_end]
         tr = trainer(config, args)
+        tr.mem_prof()
