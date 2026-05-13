@@ -16,6 +16,33 @@ def _parse_iso_date(s, field_name):
         ) from exc
 
 
+def parse_test_range(config):
+    """Return ``test_range`` as a ``(np.datetime64, np.datetime64)`` tuple.
+
+    Inference only needs the test window — not train/val. This skips the
+    train < val < test ordering check that ``parse_splits`` enforces, so an
+    inference-only config can omit ``train_range`` and ``val_range`` and
+    callers can evaluate on any date window without fabricating dummy splits.
+    """
+    splits = config.get("splits")
+    if splits is None or "test_range" not in splits:
+        raise ValueError(
+            "config['splits']['test_range'] is required for inference."
+        )
+    rng = splits["test_range"]
+    if not (hasattr(rng, "__len__") and len(rng) == 2):
+        raise ValueError(
+            f"splits.test_range must be a 2-element [start, end] list; got {rng!r}"
+        )
+    start = _parse_iso_date(rng[0], "splits.test_range[0]")
+    end = _parse_iso_date(rng[1], "splits.test_range[1]")
+    if end < start:
+        raise ValueError(
+            f"splits.test_range: end ({end}) is before start ({start})."
+        )
+    return (start, end)
+
+
 def parse_splits(config):
     """Return ``{train_range, val_range, test_range}`` as ``(np.datetime64, np.datetime64)`` tuples.
 

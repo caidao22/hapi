@@ -7,7 +7,7 @@ import argparse
 import os
 from distributed import DistributedSetup, ismain, all_gather_varlen
 import xarray as xr
-from config_utils import load_yaml_config, normalize_variable_config, parse_splits, validate_variable_config
+from config_utils import load_yaml_config, normalize_variable_config, parse_test_range, validate_variable_config
 
 DEFAULT_RETURN_PERIODS = (1.5, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0)
 DEFAULT_GLOFAS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "glofas_forcast")
@@ -103,8 +103,7 @@ class inference(trainer):
         self.num_forcing = config.get("num_forcing", 0)
         self.num_prognostic = config.get("num_prognostic", len(config["in_variables"]) - self.num_forcing - self.num_static)
         self.out_variables = config["in_variables"][:self.num_prognostic]
-        splits = parse_splits(config)
-        self.test_range = splits["test_range"]
+        self.test_range = parse_test_range(config)
         bundle = load_input_data(
             config, date_range=self.test_range, device=self.device
         )
