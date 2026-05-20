@@ -570,10 +570,17 @@ class trainer:
                 torch.tensor(pw[:self.num_prognostic], device=self.device)
                 if pw else torch.ones(self.num_prognostic, device=self.device)
             )
+            # Linear weight warmup from 0 -> bsp_weight over the first
+            # `bsp_warmup_epochs`. Mitigates the huge first-batch shock
+            # observed at fine-tune start (bsp_raw can be >10^4 × the data
+            # term before the model's output spectrum matches the target).
+            self.bsp_warmup_epochs = int(config.get("bsp_warmup_epochs", 0))
             if ismain():
                 print(
                     f"[bsp] enabled  weight={self.bsp_weight}  n_bins={self.bsp_module.n_bins}  "
-                    f"lambda_mode={config.get('bsp_lambda_mode', 'ones')}",
+                    f"lambda_mode={config.get('bsp_lambda_mode', 'ones')}  "
+                    f"form={self.bsp_module.form}  eps={self.bsp_module.eps}  "
+                    f"warmup_epochs={self.bsp_warmup_epochs}",
                     flush=True,
                 )
         # Precompute denoising thresholds for vectorized application
@@ -1006,19 +1013,25 @@ class trainer:
                             output, target[:, j : j + 1, :self.num_prognostic]
                         )
                         bsp_term = (self._bsp_var_weight * bsp_per_var).mean()
+                        if self.bsp_warmup_epochs > 0:
+                            warmup_frac = min(1.0, (epoch + 1) / self.bsp_warmup_epochs)
+                        else:
+                            warmup_frac = 1.0
+                        bsp_weight_eff = self.bsp_weight * warmup_frac
                         if i == 0 and ismain():
                             base = loss.detach().item()
                             bsp_raw = bsp_term.detach().item()
-                            bsp_scaled = self.bsp_weight * bsp_raw
+                            bsp_scaled = bsp_weight_eff * bsp_raw
                             print(
                                 f"[bsp diag] epoch first batch  "
                                 f"{self.config['loss']}={base:.4e}  "
                                 f"bsp_raw={bsp_raw:.4e}  "
                                 f"bsp_scaled={bsp_scaled:.4e}  "
+                                f"warmup={warmup_frac:.3f}  "
                                 f"ratio={bsp_scaled/max(base,1e-12):.3f}",
                                 flush=True,
                             )
-                        loss = loss + self.bsp_weight * bsp_term
+                        loss = loss + bsp_weight_eff * bsp_term
                 else:
                     # Detach to stop gradients — frees the intermediate graph
                     output = output.detach()

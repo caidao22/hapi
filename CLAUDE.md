@@ -139,7 +139,9 @@ Mask and normalization-stat caches are keyed by variable names only. If variable
 - `bsp_loss_weight`: μ, coefficient applied to BSP term (0 disables)
 - `bsp_n_bins`: number of linear isotropic-|k| bins (default 32)
 - `bsp_lambda_mode`: `ones` or `k2` for high-frequency emphasis (default `ones`)
-- `bsp_eps`: numerical stabilizer in the energy ratio (default 1e-8)
+- `bsp_eps`: numerical stabilizer in the energy ratio (default 1e-3; was 1e-8, raised to floor near-empty target bins where the ratio explodes)
+- `bsp_form`: `ratio` (paper Eq.7, default) or `log` (symmetric `(log(Eu+eps)-log(Ev+eps))²`). The ratio form is asymmetric and explodes when Eu >> Ev; the log form is bounded both ways and much friendlier when warm-starting from a multistep finetune
+- `bsp_warmup_epochs`: linearly ramp `bsp_loss_weight` from 0 to its target over the first N epochs (default 0 = no warmup). Mitigates the first-batch shock where bsp_raw can be 10⁴× the data term before the model's output spectrum matches the target
 
 The CONUS prognostic mask is applied in physical space before the 2D FFT, and BSP is averaged over channels weighted by `prior_weights` so it composes with the existing per-variable loss. Only the gradient-bearing final step contributes — intermediate detached steps are skipped (no extra forward cost).
 

@@ -128,10 +128,12 @@ class BSPLoss(nn.Module):
     space before the FFT so the spectrum reflects the in-domain field.
     """
 
-    def __init__(self, H, W, n_bins=32, lambda_mode="ones", eps=1e-8, mask=None):
+    def __init__(self, H, W, n_bins=32, lambda_mode="ones", eps=1e-3, mask=None, form="ratio"):
         super().__init__()
         if lambda_mode not in ("ones", "k2"):
             raise ValueError(f"lambda_mode must be 'ones' or 'k2', got {lambda_mode!r}")
+        if form not in ("ratio", "log"):
+            raise ValueError(f"form must be 'ratio' or 'log', got {form!r}")
         # Full fft2 (not rfft2) so isotropic binning over |k| is symmetric
         # in kx — matches the reference impl at github.com/ISCLPurdue/bsp_chaos
         ky = torch.fft.fftfreq(H, d=1.0).abs()              # (H,)
@@ -163,6 +165,7 @@ class BSPLoss(nn.Module):
             self.mask = None
         self.n_bins = n_bins
         self.eps = eps
+        self.form = form
         self._H = H
         self._W = W
 
@@ -185,8 +188,15 @@ class BSPLoss(nn.Module):
         to the MSE/Huber term — keeps composition explicit."""
         Eu = self._binned_power(pred)
         Ev = self._binned_power(target)
-        ratio = (Eu + self.eps) / (Ev + self.eps)
-        return ((1.0 - ratio) ** 2).mean(dim=(0, 1, 3))     # average over B, T, bins
+        if self.form == "log":
+            # Symmetric in pred/target — bounded gradient regardless of how
+            # mismatched Eu/Ev are at the start of fine-tuning. The ratio form
+            # below explodes when Eu >> Ev on near-empty target bins.
+            term = (torch.log(Eu + self.eps) - torch.log(Ev + self.eps)) ** 2
+        else:
+            ratio = (Eu + self.eps) / (Ev + self.eps)
+            term = (1.0 - ratio) ** 2
+        return term.mean(dim=(0, 1, 3))                     # average over B, T, bins
 
 
 def build_bsp_loss(config, device, mask=None, grid_size=None):
@@ -212,8 +222,9 @@ def build_bsp_loss(config, device, mask=None, grid_size=None):
         H, W,
         n_bins=int(config.get("bsp_n_bins", 32)),
         lambda_mode=config.get("bsp_lambda_mode", "ones"),
-        eps=float(config.get("bsp_eps", 1e-8)),
+        eps=float(config.get("bsp_eps", 1e-3)),
         mask=mask,
+        form=config.get("bsp_form", "ratio"),
     ).to(device)
     return module, weight
 

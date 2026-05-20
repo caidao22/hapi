@@ -1,0 +1,12 @@
+base: conus_5km_24hr_12var_small_multistepfinetune.yaml
+
+outdir: ../runs/conus_5km_24hr_dt1_lcrc_gated_ft_bsp_small
+
+mmapdir: /local/scratch
+
+bsp_loss_weight: 0.1
+bsp_n_bins: 32
+bsp_lambda_mode: ones
+bsp_eps: 1.0e-3
+bsp_form: log
+bsp_warmup_epochs: 10
