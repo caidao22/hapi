@@ -1034,7 +1034,7 @@ class trainer:
                         loss = loss + bsp_weight_eff * bsp_term
                 else:
                     # Detach to stop gradients — frees the intermediate graph
-                    output = output.detach()
+                    # output = output.detach()  # pushforward trick disabled: full BPTT through rollout
                     if per_var_steps is not None:
                         _, per_var = self.criterion(output, target[:, j : j + 1, :self.num_prognostic])
                         per_var_steps.append(per_var)

@@ -1,6 +1,6 @@
 steps: 1
 step_interval_tag: 24hr
-batch_size: 8
+batch_size: 6
 # Role order is normalized as prognostic -> forcing -> static.
 # Only prognostic targets should carry init_log_var / prior_weight.
 variables:
@@ -69,7 +69,7 @@ uncertainty_loss: true
 #### Optional ####
 mmapdir: /scratch
 history_size: 2
-amp: true
+amp: false
 #### Model parameters ####
 parameters:
   model: swinrope # swinv2 or swinrope. swinv2 uses ape. swinrope uses rope
