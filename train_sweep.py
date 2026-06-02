@@ -126,16 +126,21 @@ else:
                 is_oom = isinstance(e, torch.cuda.OutOfMemoryError) or (
                     "out of memory" in str(e).lower()
                 ) or isinstance(getattr(e, "__cause__", None), torch.cuda.OutOfMemoryError)
-                print(f"{'OOM' if is_oom else type(e).__name__}: skipping this config.")
+                err_name = type(e).__name__
+                print(f"{'OOM' if is_oom else err_name}: skipping this config.")
                 traceback.print_exc()
-                wandb.log({"oom": True})
-                wandb.finish()
+                # Tag the failure mode accurately. `oom` was previously used for
+                # every non-KB-interrupt failure, which polluted past sweep data.
                 if is_oom:
-                    # CUDA context is corrupted after OOM — kill the process so
-                    # the wrapper script can restart with a fresh CUDA context.
-                    # Must use os._exit() because wandb.agent() runs safe_train
-                    # in a multiprocessing.Process; sys.exit() may not suffice.
-                    os._exit(1)
+                    wandb.log({"oom": True})
+                else:
+                    wandb.log({"failed": True, "error_type": err_name, "error": str(e)[:500]})
+                wandb.finish()
+                # OOM corrupts the CUDA context — must kill the process so the
+                # wrapper script can restart with a fresh CUDA context. Must use
+                # os._exit() because wandb.agent() runs safe_train in a
+                # multiprocessing.Process; sys.exit() may not suffice.
+                os._exit(1)
         finally:
             # Cleanup for non-OOM cases (OOM exits above).
             tr.model = None
