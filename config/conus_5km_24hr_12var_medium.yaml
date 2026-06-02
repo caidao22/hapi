@@ -1,6 +1,6 @@
 steps: 1
 step_interval_tag: 24hr
-batch_size: 8
+batch_size: 6
 # Role order is normalized as prognostic -> forcing -> static.
 # This family predicts 4 GloFAS targets, uses 6 ERA5 forcings, and keeps 2 static fields as context.
 variables:
@@ -8,25 +8,25 @@ variables:
     role: prognostic
     norm: log1p
     target: true
-    init_log_var: -1.24
+    init_log_var: -4.24
     prior_weight: 5.0
   - name: runoff_water_equivalent
     role: prognostic
     norm: log1p
     target: true
-    init_log_var: -2.23
+    init_log_var: -3.17
     prior_weight: 1.0
   - name: snow_depth_water_equivalent
     role: prognostic
     norm: log1p
     target: true
-    init_log_var: -2.09
+    init_log_var: -3.00
     prior_weight: 1.0
   - name: soil_wetness_index
     role: prognostic
     norm: minmax
     target: true
-    init_log_var: -3.21
+    init_log_var: -4.48
     prior_weight: 1.0
   - name: runoff
     role: forcing
@@ -52,7 +52,7 @@ variables:
   - name: uparea
     role: static
     norm: log1p
-inputdir: /lcrc/project/generative_hydrology/hongzh/conus_5km
+inputdir: /eagle/projects/generative_hydrology/flood_model/hongzh/conus_5km
 file_label: '2005-2024'
 splits:
   train_range: ['2005-01-01', '2022-12-31']
@@ -60,7 +60,7 @@ splits:
   test_range:  ['2024-01-01', '2024-12-31']
 #outdir: ./multivar_5km_24hr_dt1_lcrc_dec05
 # Optional: omit group to default to the final path component of outdir.
-outdir: conus_5km_24hr_dt1_lcrc_gated_mar18_medium
+outdir: ../runs/conus_5km_24hr_dt1_lcrc_gated_may31_medium
 hot_start: true
 fine_tune: false
 wandblogger: false
@@ -68,17 +68,17 @@ no_validation: false
 loss: wmae # wmae, wmse, or any PyTorch nn loss (e.g., MSELoss, L1Loss, HuberLoss, SmoothL1Loss)
 uncertainty_loss: true
 #### Optional ####
-mmapdir: /scratch
+mmapdir: /local/scratch
 history_size: 2
-amp: true
+amp: false
 #### Model parameters ####
 parameters:
   model: swinrope # swinv2 or swinrope. swinv2 uses ape. swinrope uses rope
   patch_size: 2
-  embed_dim: 240
+  embed_dim: 192
   window_size: 8
-  depths: '1 1 4'
-  epochs: 18000
+  depths: '1 2 8'
+  epochs: 4000
   warmup_epochs: 2
   weight_decay: 1e-8 # unused
   base_lr: 5e-04
