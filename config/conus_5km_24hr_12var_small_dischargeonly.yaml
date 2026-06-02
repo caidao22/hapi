@@ -1,0 +1,100 @@
+## Discharge-only ablation of conus_5km_24hr_12var_small_v2.yaml
+## Single-axis change: river_discharge is the only prognostic. The three other
+## prognostic vars (runoff_water_equivalent, snow_depth_water_equivalent,
+## soil_wetness_index) are demoted to forcing so the discharge-only model still
+## sees the same total input information at every rollout step, only the
+## autoregressive feedback loop changes. All other hyperparameters are kept
+## identical to small_v2 for a fair comparison.
+
+steps: 1
+step_interval_tag: 24hr
+batch_size: 6
+# Role order is normalized as prognostic -> forcing -> static.
+# Only prognostic targets should carry init_log_var / prior_weight.
+variables:
+  - name: river_discharge_in_the_last_24_hours
+    role: prognostic
+    norm: log1p
+    target: true
+    init_log_var: -4.24
+    prior_weight: 1.0
+  - name: runoff_water_equivalent
+    role: forcing
+    norm: log1p
+  - name: snow_depth_water_equivalent
+    role: forcing
+    norm: log1p
+  - name: soil_wetness_index
+    role: forcing
+    norm: minmax
+  - name: runoff
+    role: forcing
+    norm: log1p
+  - name: total_precipitation
+    role: forcing
+    norm: log1p
+  - name: total_evaporation
+    role: forcing
+    norm: std
+  - name: volumetric_soil_water_layer_1
+    role: forcing
+    norm: minmax
+  - name: surface_solar_radiation_downwards
+    role: forcing
+    norm: std
+  - name: 2m_temperature
+    role: forcing
+    norm: std
+  - name: dem
+    role: static
+    norm: std
+  - name: uparea
+    role: static
+    norm: log1p
+inputdir: /lcrc/project/generative_hydrology/hongzh/conus_5km
+file_label: '2005-2024'
+splits:
+  train_range: ['2005-01-01', '2022-12-31']
+  val_range:   ['2023-01-01', '2023-12-31']
+  test_range:  ['2024-01-01', '2024-11-01']
+outdir: conus_5km_24hr_dt1_lcrc_gated_jun01_small_dischargeonly
+# Fresh training, not warm-started from the multi-variable checkpoint;
+# the ablation must be trained from random init for a fair comparison.
+hot_start: true
+fine_tune: false
+wandblogger: false
+no_validation: false
+loss: wmae
+# Learned per-variable uncertainty weighting is moot with a single prognostic
+# variable: the lone learned log-scale s_1 has no cross-variable counterpart
+# to anchor against and degenerates to a global loss rescaling that can stall
+# training. The discharge-only ablation therefore necessarily removes both
+# the multi-variable feedback (B1) and the learned-uncertainty weighting (B2);
+# the paper reports this as a single combined ablation row.
+uncertainty_loss: false
+#### Optional ####
+mmapdir: /scratch
+history_size: 2
+amp: false
+#### Model parameters ####
+parameters:
+  model: swinrope
+  patch_size: 2
+  embed_dim: 192
+  window_size: 8
+  depths: '1 2 4'
+  epochs: 4000
+  warmup_epochs: 2
+  weight_decay: 1e-8
+  base_lr: 5e-04
+  warmup_lr: 1e-08
+  min_lr: 1e-07
+  lr_scheduler_name: cosine
+  lr_scheduler_epochs_per_cycle: 20
+  lr_scheduler_decay_epochs: 20
+  lr_scheduler_decay_rate: 0.1
+  lr_scheduler_multisteps: []
+  lr_scheduler_warmup_prefix: true
+  use_checkpoint: true
+  gated_attn: true
+  use_fused_attn: true
