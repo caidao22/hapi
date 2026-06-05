@@ -355,7 +355,7 @@ class inference(trainer):
                         f"{n_matched}/{len(ds_dates)} dataset frames covered",
                         flush=True,
                     )
-        sources = ("model", "persistence") + (("glofas",) if glofas_arr_np is not None else ())
+        sources = ("hapi", "persistence") + (("glofas",) if glofas_arr_np is not None else ())
 
         def _make_accumulators():
             return {
@@ -400,10 +400,11 @@ class inference(trainer):
             a["tn"][j] += (~pred_ev & ~tgt_ev & m4).sum(dim=(0, 2, 3))
 
         # Per-day arrays (rank-local, moved to CPU per batch to bound GPU mem).
-        # daily[s]["idx"] is a list of (n_local,) int64 dataset indices identifying
-        # the valid date of each row in daily[s]["arr"] (n_local, H, W) float32.
+        # daily[s]["idx"]  : list of (n_local,) int64 dataset indices (valid date)
+        # daily[s]["lead"] : list of (n_local,) int64 rollout lead (1..steps)
+        # daily[s]["arr"]  : list of (n_local, H, W) float32 prediction arrays
         # GloFAS only emits rows for the leads it covers.
-        daily = {s: {"idx": [], "arr": []} for s in (sources + ("target",))}
+        daily = {s: {"idx": [], "lead": [], "arr": []} for s in (sources + ("target",))}
 
         eval_start = timeit.default_timer()
         n_batches = len(self.test_dataloader)
@@ -472,14 +473,18 @@ class inference(trainer):
                             flush=True,
                         )
 
-                    _accumulate(acc["model"], j, pred_phys, tgt_phys)
+                    _accumulate(acc["hapi"], j, pred_phys, tgt_phys)
                     _accumulate(acc["persistence"], j, pers_phys, tgt_phys)
                     valid_idx_j = target_idx[:, j].cpu().numpy().astype(np.int64)
-                    daily["model"]["idx"].append(valid_idx_j)
-                    daily["model"]["arr"].append(pred_phys.detach().cpu().numpy().astype(np.float32))
+                    lead_j = np.full(len(valid_idx_j), j + 1, dtype=np.int64)
+                    daily["hapi"]["idx"].append(valid_idx_j)
+                    daily["hapi"]["lead"].append(lead_j)
+                    daily["hapi"]["arr"].append(pred_phys.detach().cpu().numpy().astype(np.float32))
                     daily["persistence"]["idx"].append(valid_idx_j)
+                    daily["persistence"]["lead"].append(lead_j)
                     daily["persistence"]["arr"].append(pers_phys.detach().cpu().numpy().astype(np.float32))
                     daily["target"]["idx"].append(valid_idx_j)
+                    daily["target"]["lead"].append(lead_j)
                     daily["target"]["arr"].append(tgt_phys.detach().cpu().numpy().astype(np.float32))
                     if glofas_phys_per_lead is not None and j < n_glofas_leads:
                         gph = glofas_phys_per_lead[:, j]
@@ -543,6 +548,7 @@ class inference(trainer):
                             )
                         _accumulate(acc["glofas"], j, gph, tgt_phys)
                         daily["glofas"]["idx"].append(valid_idx_j)
+                        daily["glofas"]["lead"].append(lead_j)
                         daily["glofas"]["arr"].append(gph.detach().cpu().numpy().astype(np.float32))
 
                     # advance rollout
@@ -578,16 +584,20 @@ class inference(trainer):
             if not d["idx"]:
                 continue
             idx_local = torch.from_numpy(np.concatenate(d["idx"])).to(self.device)
+            lead_local = torch.from_numpy(np.concatenate(d["lead"])).to(self.device)
             arr_local = torch.from_numpy(np.concatenate(d["arr"], axis=0)).to(self.device)
             if self.conn.isdistributed:
                 idx_pieces = all_gather_varlen(idx_local, device=self.device)
+                lead_pieces = all_gather_varlen(lead_local, device=self.device)
                 arr_pieces = all_gather_varlen(arr_local, device=self.device)
                 idx_all = torch.cat(idx_pieces).cpu().numpy()
+                lead_all = torch.cat(lead_pieces).cpu().numpy()
                 arr_all = torch.cat(arr_pieces).cpu().numpy()
             else:
                 idx_all = idx_local.cpu().numpy()
+                lead_all = lead_local.cpu().numpy()
                 arr_all = arr_local.cpu().numpy()
-            daily_gathered[s] = (idx_all, arr_all)
+            daily_gathered[s] = (idx_all, lead_all, arr_all)
         # Free the rank-local refs now that pieces have been gathered.
         daily = None
 
@@ -660,34 +670,49 @@ class inference(trainer):
                     )
 
         # ---- per-day NetCDF ----
-        # Sort by valid date and dedupe sampler-padded duplicates
-        # (DistributedSampler pads dataset length up to a multiple of
-        # world_size by repeating early indices). Write one TIME entry per
-        # unique valid date; sources missing for a given date are NaN.
+        # Schema:
+        #   target_discharge(TIME, LAT, LON)             -- lead-independent
+        #   <source>_discharge(TIME, LEAD, LAT, LON)     -- one entry per (date, lead)
+        # No dedupe across leads. Sampler-padded duplicates (same source, same
+        # date, same lead) just overwrite the same cell with the same value.
         ds_dates = self.test_dataloader.dataset.dates
         H_full, W_full = self.lat.shape[0], self.lon.shape[0]
-        daily_arrays = {}
-        for s, (idx_all, arr_all) in daily_gathered.items():
-            order = np.argsort(idx_all, kind="stable")
-            idx_all = idx_all[order]
-            arr_all = arr_all[order]
-            keep = np.concatenate(([True], idx_all[1:] != idx_all[:-1]))
-            daily_arrays[s] = (idx_all[keep], arr_all[keep])
 
-        if daily_arrays:
-            all_idx = sorted(set().union(*[set(v[0].tolist()) for v in daily_arrays.values()]))
-            all_idx_np = np.array(all_idx, dtype=np.int64)
-            T = len(all_idx_np)
+        if daily_gathered:
+            # Build the union of (date, lead) across all sources.
+            all_idx_set = set()
+            all_lead_set = set()
+            for s, (idx_all, lead_all, _) in daily_gathered.items():
+                all_idx_set.update(idx_all.tolist())
+                if s != "target":
+                    all_lead_set.update(lead_all.tolist())
+            all_idx_np = np.array(sorted(all_idx_set), dtype=np.int64)
+            all_leads = np.array(sorted(all_lead_set), dtype=np.int64)
+            T = len(all_idx_np); L = len(all_leads)
+
             data_vars = {}
-            for s, (idx_s, arr_s) in daily_arrays.items():
-                full = np.full((T, H_full, W_full), np.nan, dtype=np.float32)
-                pos = np.searchsorted(all_idx_np, idx_s)
-                full[pos] = arr_s
-                data_vars[f"{s}_discharge"] = (("TIME", "LAT", "LON"), full)
+            for s, (idx_all, lead_all, arr_all) in daily_gathered.items():
+                if s == "target":
+                    # Dedupe per valid date (target is lead-independent).
+                    order = np.argsort(idx_all, kind="stable")
+                    idx_s = idx_all[order]; arr_s = arr_all[order]
+                    keep = np.concatenate(([True], idx_s[1:] != idx_s[:-1]))
+                    idx_s = idx_s[keep]; arr_s = arr_s[keep]
+                    full = np.full((T, H_full, W_full), np.nan, dtype=np.float32)
+                    pos = np.searchsorted(all_idx_np, idx_s)
+                    full[pos] = arr_s
+                    data_vars[f"{s}_discharge"] = (("TIME", "LAT", "LON"), full)
+                else:
+                    full = np.full((T, L, H_full, W_full), np.nan, dtype=np.float32)
+                    t_pos = np.searchsorted(all_idx_np, idx_all)
+                    l_pos = np.searchsorted(all_leads, lead_all)
+                    full[t_pos, l_pos] = arr_all
+                    data_vars[f"{s}_discharge"] = (("TIME", "LEAD", "LAT", "LON"), full)
             dates_out = ds_dates[all_idx_np]
             ds_daily = xr.Dataset(
                 data_vars=data_vars,
-                coords={"TIME": dates_out, "LAT": self.lat, "LON": self.lon},
+                coords={"TIME": dates_out, "LEAD": all_leads,
+                        "LAT": self.lat, "LON": self.lon},
             )
             if daily_output_path is None:
                 daily_output_path = os.path.join(
@@ -700,7 +725,8 @@ class inference(trainer):
             }
             ds_daily.to_netcdf(daily_output_path, encoding=encoding)
             print(f"saved per-day discharge to {daily_output_path}  "
-                  f"(T={T} days, sources={list(daily_arrays.keys())})")
+                  f"(T={T} days, L={L} leads={all_leads.tolist()}, "
+                  f"sources={list(daily_gathered.keys())})")
 
         # ---- CSV ----
         if output_path is None:
@@ -740,11 +766,18 @@ if __name__ == "__main__":
                              "instead of saving predictions.")
     parser.add_argument("--predict_and_evaluate", action="store_true",
                         help="Save the predictions NetCDF and then run the evaluation.")
+    parser.add_argument("--steps", type=int, default=None,
+                        help="Override the YAML's 'steps' (rollout depth) at inference time. "
+                             "Lets a model trained with steps=1 be rolled out for any depth at "
+                             "evaluation, producing predictions at leads 1..steps in "
+                             "daily_discharge.nc. If omitted, the YAML's steps is used.")
     args = parser.parse_args()
 
     config = load_yaml_config(args.yaml_config)
     config = normalize_variable_config(config)
     config = validate_variable_config(config)
+    if args.steps is not None:
+        config["steps"] = args.steps
     infer = inference(config, args)
     if args.evaluate:
         infer.evaluate()
