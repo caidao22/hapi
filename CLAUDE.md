@@ -151,6 +151,7 @@ The CONUS prognostic mask is applied in physical space before the 2D FFT, and BS
 - `ismain()` guards logging/checkpointing; `islocalmain()` guards per-node file operations
 - `barrier()` and `all_reduce_scalar()` short-circuit when `dist.is_initialized()` is false (single-GPU path); otherwise errors from the collective propagate — a c10d timeout will surface, not be swallowed
 - `init_process_group` uses a 60-min timeout instead of the NCCL default 10 min, to cover the startup copy from `inputdir` to `mmapdir` (both are per-machine config values). Only local-main copies while every other rank blocks in the following all_reduce, so the timeout must exceed the slowest copy — worst case observed on Polaris is 1814 s
+- `init_process_group` passes `device_id` so the process group has a `bound_device_id`. Without it `dist.barrier()` may place every rank on a node onto device 0. Note `barrier(device)` at `input_data.py` passes a `torch.device` where torch requires a *list*, so that argument is silently ignored — the binding is what actually makes it correct
 
 ## Config Structure (YAML)
 

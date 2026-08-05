@@ -39,9 +39,22 @@ class DistributedSetup:
             # copy. Worst case observed on Polaris is 1814 s, which a 30-min
             # ceiling does not clear. Raising a watchdog is free when healthy
             # — it only bounds how long a stalled collective waits.
+            #
+            # device_id: binds this rank's device to the process group.
+            # Without it dist.barrier() falls through to
+            # torch._C._get_accelerator() and may put every rank on a node
+            # onto device 0 ("all processes creating context on device 0",
+            # per torch's own warning) — the likely reason barrier() alone
+            # was unreliable after that copy. Binding here fixes every
+            # barrier call site at once, including barrier(device), which
+            # passes a torch.device where torch requires a list and is
+            # silently ignored. Use self.gpu (an int) — torch.device("cpu")
+            # has index None. Side effect: NCCL init becomes eager, so
+            # communicator errors surface here, not at the first collective.
             dist.init_process_group(
                 backend="nccl", world_size=self.world_size, rank=self.rank,
                 timeout=timedelta(minutes=60),
+                device_id=torch.device(f"cuda:{self.gpu}"),
             )
         except Exception:
             # Under a real launcher, failing to init must be fatal. Falling
