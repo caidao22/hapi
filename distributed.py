@@ -2,10 +2,18 @@ import torch
 import torch.distributed as dist
 import os, subprocess
 import numpy as np
+from datetime import timedelta
 
 
 class DistributedSetup:
     def __init__(self, defaultgpu=0):
+        # Whether a launcher (SLURM / torchrun / JSM) put us in a multi-rank
+        # job. Decided before the try block so the except below can tell a
+        # genuine distributed failure apart from a plain single-GPU run.
+        launched = any(
+            os.environ.get(v) is not None
+            for v in ("SLURM_NTASKS", "WORLD_SIZE", "JSM_NAMESPACE_SIZE")
+        )
         try:
             # os.environ["MASTER_ADDR"] = "localhost"
             # os.environ["MASTER_PORT"] = "12355"
@@ -24,10 +32,23 @@ class DistributedSetup:
                 self.rank = int(os.environ["JSM_NAMESPACE_RANK"])
                 self.gpu = int(os.environ["JSM_NAMESPACE_LOCAL_RANK"])
                 os.environ["RANK"] = os.environ["JSM_NAMESPACE_RANK"]
+            # timeout: 60 min, not the 10-min NCCL default. At startup only
+            # local-main copies the dataset from `inputdir` to `mmapdir`
+            # (see input_data.py); every other rank blocks in the following
+            # all_reduce meanwhile, so the timeout must exceed the slowest
+            # copy. Worst case observed on Polaris is 1814 s, which a 30-min
+            # ceiling does not clear. Raising a watchdog is free when healthy
+            # — it only bounds how long a stalled collective waits.
             dist.init_process_group(
-                backend="nccl", world_size=self.world_size, rank=self.rank
+                backend="nccl", world_size=self.world_size, rank=self.rank,
+                timeout=timedelta(minutes=60),
             )
-        except:
+        except Exception:
+            # Under a real launcher, failing to init must be fatal. Falling
+            # back to world_size=1 would give every rank an independent
+            # full-dataset run, all writing the same outdir, with no error.
+            if launched:
+                raise
             self.world_size = 1
             self.rank = 0
             self.gpu = defaultgpu
@@ -53,12 +74,11 @@ def all_reduce_list(data, device, op=dist.ReduceOp.SUM, average=False):
 
 
 def all_reduce_scalar(s, device, op=dist.ReduceOp.MAX):
-    try:
-        s_tensor = torch.as_tensor(s, device=device)
-        dist.all_reduce(s_tensor, op=op)
-        return s_tensor.item()
-    except:
+    if not dist.is_initialized():
         return s
+    s_tensor = torch.as_tensor(s, device=device)
+    dist.all_reduce(s_tensor, op=op)
+    return s_tensor.item()
 
 
 def reduce_scalar(s, device, rank=0, op=dist.ReduceOp.MAX):
@@ -80,10 +100,9 @@ def islocalmain():
         return True
 
 def barrier(device_ids=None):
-    try:
-        dist.barrier(device_ids=device_ids)
-    except:
-        pass
+    if not dist.is_initialized():
+        return
+    dist.barrier(device_ids=device_ids)
 
 def all_gather_varlen(s, device):
     s_tensor = torch.as_tensor(s, device=device)

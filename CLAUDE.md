@@ -147,9 +147,10 @@ The CONUS prognostic mask is applied in physical space before the 2D FFT, and BS
 
 ### Distributed (distributed.py)
 - Auto-detects SLURM, torchrun, or JSM environment variables
-- Falls back to single-GPU silently if distributed init fails
+- Falls back to single-GPU only when no launcher env vars are present. Under SLURM / torchrun / JSM a failed `init_process_group` raises instead of degrading — silently falling back would give every rank an independent full-dataset run writing the same `outdir`
 - `ismain()` guards logging/checkpointing; `islocalmain()` guards per-node file operations
-- `barrier()` wrapper has a bare `except: pass` — use `all_reduce_scalar()` for reliable synchronization
+- `barrier()` and `all_reduce_scalar()` short-circuit when `dist.is_initialized()` is false (single-GPU path); otherwise errors from the collective propagate — a c10d timeout will surface, not be swallowed
+- `init_process_group` uses a 60-min timeout instead of the NCCL default 10 min, to cover the startup copy from `inputdir` to `mmapdir` (both are per-machine config values). Only local-main copies while every other rank blocks in the following all_reduce, so the timeout must exceed the slowest copy — worst case observed on Polaris is 1814 s
 
 ## Config Structure (YAML)
 
