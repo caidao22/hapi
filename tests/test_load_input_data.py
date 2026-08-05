@@ -17,7 +17,7 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from input_data import InputBundle, load_input_data  # noqa: E402
+from input_data import InputBundle, _source_key, load_input_data  # noqa: E402
 
 
 TAG = "1d"
@@ -40,6 +40,7 @@ def _write_synthetic_inputdir(
     static_vars=("dem",),
     seed=0,
     write_masks=True,
+    scale=1.0,
 ):
     """Lay out a fake ``inputdir`` with per-variable ``.npy`` files.
 
@@ -51,7 +52,7 @@ def _write_synthetic_inputdir(
     rng = np.random.default_rng(seed)
     expected = {}
     for var in dynamic_vars:
-        arr = rng.standard_normal((T, H, W)).astype(np.float32)
+        arr = (scale * rng.standard_normal((T, H, W))).astype(np.float32)
         # Force a couple of always-zero columns so the mask is non-trivial.
         arr[:, 0, :] = 0.0
         expected[var] = arr
@@ -177,8 +178,14 @@ class MaskCorrectness(unittest.TestCase):
 
 
 class MmapBranch(unittest.TestCase):
-    """When ``mmapdir`` is set, the local-main rank copies files; a second
-    call with matching sizes must skip the recopy."""
+    """When ``mmapdir`` is set, the local-main rank copies files into a
+    per-source subdirectory; a second call with an unchanged source must skip
+    the recopy, and any change of source must force one."""
+
+    def _scratch_file(self, mm_tmp, in_tmp, var):
+        return os.path.join(
+            mm_tmp, _source_key(in_tmp), f"{var}_{TAG}_{RANGE_LABEL}.npy"
+        )
 
     def test_mmapdir_copies_then_caches(self):
         with tempfile.TemporaryDirectory() as in_tmp, tempfile.TemporaryDirectory() as mm_tmp:
@@ -191,15 +198,13 @@ class MmapBranch(unittest.TestCase):
             )
             for var in ("river_discharge", "runoff", "snow"):
                 self.assertTrue(
-                    os.path.exists(os.path.join(mm_tmp, f"{var}_{TAG}_{RANGE_LABEL}.npy"))
+                    os.path.exists(self._scratch_file(mm_tmp, in_tmp, var))
                 )
             self.assertIsInstance(bundle1.data_array, list)
             self.assertEqual(len(bundle1.data_array), 3)
 
             mtimes_before = {
-                var: os.path.getmtime(
-                    os.path.join(mm_tmp, f"{var}_{TAG}_{RANGE_LABEL}.npy")
-                )
+                var: os.path.getmtime(self._scratch_file(mm_tmp, in_tmp, var))
                 for var in ("river_discharge", "runoff", "snow")
             }
             bundle2 = load_input_data(
@@ -207,7 +212,7 @@ class MmapBranch(unittest.TestCase):
             )
             for var, mt in mtimes_before.items():
                 self.assertEqual(
-                    os.path.getmtime(os.path.join(mm_tmp, f"{var}_{TAG}_{RANGE_LABEL}.npy")),
+                    os.path.getmtime(self._scratch_file(mm_tmp, in_tmp, var)),
                     mt,
                     f"{var} should not have been recopied",
                 )
@@ -225,14 +230,55 @@ class MmapBranch(unittest.TestCase):
             load_input_data(
                 config, date_range=full, verbose=False
             )
-            target = os.path.join(mm_tmp, f"runoff_{TAG}_{RANGE_LABEL}.npy")
-            with open(target, "ab") as f:
+            target = self._scratch_file(mm_tmp, in_tmp, "runoff")
+            with open(target, "r+b") as f:
                 f.truncate(os.path.getsize(target) - 1)
             bad_size = os.path.getsize(target)
             load_input_data(
                 config, date_range=full, verbose=False
             )
             self.assertNotEqual(os.path.getsize(target), bad_size)
+
+    def test_two_datasets_do_not_share_scratch(self):
+        """Two dataset dirs with identical file names must not collide.
+
+        ``5km`` and ``conus_5km`` produce identically-named arrays of identical
+        size, so under a flat scratch namespace a copy of one served requests
+        for the other. The size/mtime check could not catch it either: the
+        stale copy came from the *newer* file, so ``dst_mtime < src_mtime`` was
+        false and no recopy fired.
+        """
+        with tempfile.TemporaryDirectory() as a_tmp, \
+             tempfile.TemporaryDirectory() as b_tmp, \
+             tempfile.TemporaryDirectory() as mm_tmp:
+            cfg_a, _ = _write_synthetic_inputdir(a_tmp, T=12)
+            cfg_b, _ = _write_synthetic_inputdir(b_tmp, T=12, scale=7.0)
+            cfg_a["mmapdir"] = mm_tmp
+            cfg_b["mmapdir"] = mm_tmp
+            full = (_date(0), _date(11))
+
+            bundle_a = load_input_data(cfg_a, date_range=full, verbose=False)
+            bundle_b = load_input_data(cfg_b, date_range=full, verbose=False)
+
+            # B must not be served A's cached bytes.
+            self.assertFalse(
+                np.array_equal(
+                    np.asarray(bundle_a.data_array[0]),
+                    np.asarray(bundle_b.data_array[0]),
+                ),
+                "second dataset was served the first dataset's scratch copy",
+            )
+            # And each must match its own source.
+            for cfg, bundle in ((cfg_a, bundle_a), (cfg_b, bundle_b)):
+                src = np.load(
+                    os.path.join(
+                        cfg["inputdir"],
+                        f"river_discharge_{TAG}_{RANGE_LABEL}.npy",
+                    )
+                )
+                np.testing.assert_array_equal(
+                    np.asarray(bundle.data_array[0]), src
+                )
 
 
 class MaskFileContract(unittest.TestCase):

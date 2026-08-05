@@ -14,12 +14,13 @@ loaded (controlled by the function's ``date_range`` argument).
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import timeit
 import warnings
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Tuple, Union
+from typing import List, Tuple, Union
 
 import numpy as np
 
@@ -87,6 +88,34 @@ def _resolve_index_range(
 
 def _file_for(inputdir: str, var: str, tag: str, file_label: str) -> str:
     return f"{inputdir}/{var}_{tag}_{file_label}.npy"
+
+
+def _source_key(inputdir: str) -> str:
+    """Stable short key identifying a dataset directory.
+
+    Includes the basename so scratch stays greppable by a human, plus a hash
+    of the resolved path so two directories with the same basename cannot
+    collide.
+    """
+    real = os.path.realpath(inputdir)
+    digest = hashlib.sha1(real.encode()).hexdigest()[:10]
+    return f"{os.path.basename(real.rstrip('/'))}-{digest}"
+
+
+def _needs_copy(src_file: str, dst_file: str) -> bool:
+    """True when the scratch copy is missing or does not match its source.
+
+    ``shutil.copy2`` preserves mtime to nanosecond precision, so an exact
+    ``mtime_ns`` comparison identifies the copy. The previous ``dst_mtime <
+    src_mtime`` ordering test was the bug: a copy taken from a *newer* file
+    looks fresh under it. Equality also catches a source re-preprocessed to
+    the same byte size, which the size check alone misses.
+    """
+    if not os.path.exists(dst_file):
+        return True
+    src = os.stat(src_file)
+    dst = os.stat(dst_file)
+    return dst.st_size != src.st_size or dst.st_mtime_ns != src.st_mtime_ns
 
 
 def load_input_data(
@@ -161,25 +190,18 @@ def load_input_data(
     if config.get("mmapdir") and os.path.isdir(config["mmapdir"]):
         if ismain() and verbose:
             tr_start = timeit.default_timer()
-        mmapdir = config["mmapdir"]
+        # Namespace the scratch copy by source directory. Without this every
+        # dataset sharing a {var}_{tag}_{file_label} naming scheme collides on
+        # one path, so a copy made from one dataset silently shadows another
+        # (5km vs conus_5km produce byte-identical shapes and sizes).
+        mmapdir = os.path.join(config["mmapdir"], _source_key(inputdir))
         if islocalmain():
+            os.makedirs(mmapdir, exist_ok=True)
             for var in dynamic_variables:
                 src_file = _file_for(inputdir, var, tag, file_label)
                 dst_file = _file_for(mmapdir, var, tag, file_label)
-                if not os.path.exists(dst_file):
+                if _needs_copy(src_file, dst_file):
                     shutil.copy2(src_file, dst_file)
-                else:
-                    # Size-only is not enough: different datasets (e.g. 5km vs
-                    # conus_5km) produce identically-shaped arrays whose stale
-                    # cache copy would silently shadow the true source. Also
-                    # check mtime so re-preprocessing the source forces a copy.
-                    src_stat = os.stat(src_file)
-                    dst_stat = os.stat(dst_file)
-                    if (
-                        dst_stat.st_size != src_stat.st_size
-                        or dst_stat.st_mtime < src_stat.st_mtime
-                    ):
-                        shutil.copy2(src_file, dst_file)
         # all_reduce as a workaround — barrier() alone is unreliable here.
         all_reduce_scalar(0, device)
         barrier(device)
