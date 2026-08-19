@@ -146,6 +146,15 @@ def normalize_variable_config(config):
     if any("norm" in v for v in ordered):
         config["custom_norm"] = [v.get("norm", "std") for v in ordered]
 
+    # Forcing variables default to ground-truth injection during rollout.
+    # `forcing_mode: persistence` holds a variable at its last-observed value
+    # instead — used for the discharge-only ablation, where the demoted
+    # land-surface variables have no operational future source. Derived into a
+    # single list that both train.py and inference.py honor.
+    persist = [v["name"] for v in forcing if v.get("forcing_mode") == "persistence"]
+    if persist:
+        config["persist_forcing_variables"] = persist
+
     target_prognostic = [v for v in prognostic if v.get("target", True)]
     if "out_variables" not in config:
         config["out_variables"] = [v["name"] for v in target_prognostic]
@@ -173,6 +182,18 @@ def validate_variable_config(config):
             raise ValueError(f"Duplicate variable name {name!r} in variables config.")
         seen.add(name)
         names.append(name)
+
+        forcing_mode = var.get("forcing_mode")
+        if forcing_mode is not None:
+            if forcing_mode not in {"ground_truth", "persistence"}:
+                raise ValueError(
+                    f"Variable {name!r} has unsupported forcing_mode {forcing_mode!r}; "
+                    "expected 'ground_truth' or 'persistence'."
+                )
+            if role != "forcing":
+                raise ValueError(
+                    f"Only forcing variables can set forcing_mode; got role {role!r} for {name!r}."
+                )
 
         has_target = "target" in var
         has_output_metadata = "init_log_var" in var or "prior_weight" in var

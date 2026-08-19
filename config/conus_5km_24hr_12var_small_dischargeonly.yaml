@@ -18,15 +18,23 @@ variables:
     target: true
     init_log_var: -4.24
     prior_weight: 1.0
+  # These three land-surface variables are prognostic in the 4-variable model
+  # but demoted to forcing here. Operationally the discharge-only model has no
+  # future source for them, so they are held at their last-observed value
+  # through the rollout (persistence) rather than fed ground truth. No effect at
+  # steps=1 (single-step pretrain); active during the multi-step fine-tune.
   - name: runoff_water_equivalent
     role: forcing
     norm: log1p
+    forcing_mode: persistence
   - name: snow_depth_water_equivalent
     role: forcing
     norm: log1p
+    forcing_mode: persistence
   - name: soil_wetness_index
     role: forcing
     norm: minmax
+    forcing_mode: persistence
   - name: runoff
     role: forcing
     norm: log1p

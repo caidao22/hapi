@@ -187,8 +187,14 @@ config["batch_size"] = 1
 
 # Test slice comes from splits.test_range in the YAML config.
 infer = inference(config, None)
-infer.predict(output_path="inference_output.nc")
+infer.evaluate()  # writes evaluation_metrics.csv + daily_prognostics.nc to outdir
 ```
+
+`evaluate()` is the only inference entry point. It writes each prognostic as
+`{var}_pred` / `{var}_target` at every rollout lead in physical units, plus the
+persistence and GloFAS discharge baselines. If the GloFAS return-level files are
+absent it skips the flood-detection metrics and still writes the continuous
+metrics and the prediction fields.
 
 See `notebooks/analysis.ipynb` and `notebooks/case_study.ipynb` for detailed examples.
 

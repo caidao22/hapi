@@ -124,6 +124,7 @@ def load_input_data(
     date_range: Tuple,
     device=None,
     verbose: bool = True,
+    allow_scratch_copy: bool = True,
 ) -> InputBundle:
     """Load every input array referenced by ``config`` for a calendar date slice.
 
@@ -141,6 +142,14 @@ def load_input_data(
     device:
         Used only for the distributed ``all_reduce_scalar`` / ``barrier``
         calls in the mmap branch. Pass ``self.device`` from the caller.
+    allow_scratch_copy:
+        When True (default) and ``mmapdir`` is configured, the local-main rank
+        copies the full per-variable ``.npy`` files to local scratch once and
+        every rank mmaps from there. That amortizes across training's many
+        epochs over nearly all years. Set False to skip the copy and read the
+        requested slice directly from ``inputdir`` via mmap — inference does
+        this because a single pass over a short ``date_range`` (e.g. one test
+        year) must not copy the entire multi-year archive (~170 GB) to scratch.
 
     The mask file ``{inputdir}/masks.npz`` is required and never written here.
     Build it once with ``data/build_dataset_masks.py`` after the per-variable
@@ -184,10 +193,13 @@ def load_input_data(
         static_fields.append(np.asarray(sf))
 
     # 4. Load dynamic variables. Preserve the existing mmap semantics: when
-    #    mmapdir is set, only the local-main rank copies missing or
-    #    size-mismatched files, all ranks barrier, then everyone mmaps from
-    #    the local copy. Otherwise read from inputdir directly.
-    if config.get("mmapdir") and os.path.isdir(config["mmapdir"]):
+    #    mmapdir is set (and the scratch copy is allowed), only the local-main
+    #    rank copies missing or size-mismatched files, all ranks barrier, then
+    #    everyone mmaps from the local copy. Otherwise (no mmapdir, or the
+    #    caller opted out via allow_scratch_copy=False) read only the requested
+    #    slice from inputdir directly — inference does this so a short test
+    #    range does not trigger a full multi-year copy to scratch.
+    if allow_scratch_copy and config.get("mmapdir") and os.path.isdir(config["mmapdir"]):
         if ismain() and verbose:
             tr_start = timeit.default_timer()
         # Namespace the scratch copy by source directory. Without this every

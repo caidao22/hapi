@@ -43,8 +43,17 @@ from inference import inference
 config = load_yaml_config('config/conus_5km_24hr_12var_small.yaml')
 config = validate_variable_config(normalize_variable_config(config))
 infer = inference(config, None)  # uses splits.test_range from the config
-infer.predict(output_path="inference_output.nc")
+infer.evaluate()  # writes evaluation_metrics.csv + daily_prognostics.nc to outdir
 ```
+
+`evaluate()` is the only inference entry point. It writes every prognostic as
+`{var}_pred` / `{var}_target` at every rollout lead, in **physical units**,
+alongside the persistence and GloFAS discharge baselines. Where the GloFAS
+return-level files are missing it skips flood-detection metrics and still
+writes continuous metrics and fields. The former `predict()` was removed: it
+wrote the same fields in *normalized* space (discharge as `log1p`, max ~9.4
+rather than ~12,432 m³/s) with no attribute recording the transform, so any
+metric derived from its NetCDF was silently incomparable with the tables.
 
 ## Architecture Overview
 

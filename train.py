@@ -471,6 +471,28 @@ class trainer:
         self.num_forcing = config.get("num_forcing", 0)
         self.num_prognostic = config.get("num_prognostic", len(config["in_variables"]) - self.num_forcing - self.num_static)
         self.out_variables = config["in_variables"][:self.num_prognostic]
+        # Persistence forcing: channel indices held at their analysis-time value
+        # through the rollout instead of injected from ground truth (see
+        # `forcing_mode: persistence` in the config). Empty by default.
+        # Restricted to the forcing block and raising on no match, to stay in
+        # step with inference.configure_persistence_forcing(): persisting a
+        # prognostic channel would silently break autoregressive feedback, and
+        # a name that matches nothing would silently train an un-ablated model.
+        persist_names = set(config.get("persist_forcing_variables") or [])
+        forcing_vars = config["in_variables"][
+            self.num_prognostic:self.num_prognostic + self.num_forcing]
+        self._persist_ch = [
+            self.num_prognostic + j for j, name in enumerate(forcing_vars)
+            if name in persist_names
+        ]
+        if persist_names and not self._persist_ch:
+            raise ValueError(
+                f"persist_forcing_variables={sorted(persist_names)} matched no "
+                f"forcing variable; available: {forcing_vars}")
+        if self._persist_ch and ismain():
+            persisted = [config["in_variables"][c] for c in self._persist_ch]
+            print(f"Persistence forcing enabled for: {persisted} "
+                  f"(held at last-observed value through rollout)")
         if ismain():
             os.makedirs(config["outdir"], exist_ok=True)
         self.config["checkpoint_path"] = config["outdir"]  # add a new entry
@@ -978,6 +1000,9 @@ class trainer:
             input, target = input.to(self.device), target.to(self.device)
             if self._masks_prognostic is not None:
                 target[:, :, :self.num_prognostic] = target[:, :, :self.num_prognostic] * self._masks_prognostic
+            # Snapshot analysis-time value of any persistence-forced channels
+            persist_vals = (input[:, -1, self._persist_ch].clone()
+                            if self._persist_ch else None)
             self.optimizer.zero_grad()
             amp_ctx = torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=self.use_amp)
             amp_ctx.__enter__()
@@ -1050,6 +1075,8 @@ class trainer:
                     input[:, -1, :self.num_prognostic] = output[:, 0]
                     if self.num_forcing > 0:
                         input[:, -1, self.num_prognostic:self.num_prognostic + self.num_forcing] = target[:, j, self.num_prognostic:]
+                        if self._persist_ch:  # override with held analysis-time value
+                            input[:, -1, self._persist_ch] = persist_vals
             if per_var_steps:
                 prior_wt = torch.tensor(self.config["prior_weights"]) if "prior_weights" in self.config else None
                 unc_wt = torch.exp(-self.loss_params).detach() if self.loss_params is not None else None
@@ -1134,6 +1161,9 @@ class trainer:
                 input, target = input.to(self.device), target.to(self.device)
                 if self._masks_prognostic is not None:
                     target[:, :, :self.num_prognostic] = target[:, :, :self.num_prognostic] * self._masks_prognostic
+                # Snapshot analysis-time value of any persistence-forced channels
+                persist_vals = (input[:, -1, self._persist_ch].clone()
+                                if self._persist_ch else None)
                 amp_ctx = torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=self.use_amp)
                 amp_ctx.__enter__()
                 per_var_accum = 0
@@ -1167,6 +1197,8 @@ class trainer:
                     input[:, -1, :self.num_prognostic] = output[:, 0]
                     if self.num_forcing > 0:
                         input[:, -1, self.num_prognostic:self.num_prognostic + self.num_forcing] = target[:, j, self.num_prognostic:]
+                        if self._persist_ch:  # override with held analysis-time value
+                            input[:, -1, self._persist_ch] = persist_vals
                     if self.ploss_model is not None:
                         ploss = 0.0
                         input_target = torch.cat(

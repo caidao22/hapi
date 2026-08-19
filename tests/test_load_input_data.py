@@ -280,6 +280,35 @@ class MmapBranch(unittest.TestCase):
                     np.asarray(bundle.data_array[0]), src
                 )
 
+    def test_allow_scratch_copy_false_skips_copy(self):
+        """Inference passes ``allow_scratch_copy=False``: even with ``mmapdir``
+        set, no scratch copy is made and only the requested slice is read
+        directly from ``inputdir`` (the direct-slice branch)."""
+        with tempfile.TemporaryDirectory() as in_tmp, tempfile.TemporaryDirectory() as mm_tmp:
+            config, _ = _write_synthetic_inputdir(in_tmp, T=12)
+            config["mmapdir"] = mm_tmp
+            sub = (_date(3), _date(7))  # strict sub-range, like a test window
+
+            bundle = load_input_data(
+                config, date_range=sub, verbose=False, allow_scratch_copy=False
+            )
+
+            # No scratch namespace/files created at all.
+            self.assertFalse(
+                os.path.exists(os.path.join(mm_tmp, _source_key(in_tmp))),
+                "allow_scratch_copy=False must not copy to scratch",
+            )
+            # Direct branch returns a single (C, T, H, W) ndarray, not a list,
+            # and its time axis spans only the requested slice, not all of T.
+            self.assertIsInstance(bundle.data_array, np.ndarray)
+            self.assertEqual(bundle.data_array.shape[1], 5)  # _date(3)..(7) incl.
+            for k, var in enumerate(("river_discharge", "runoff", "snow")):
+                src = np.load(
+                    os.path.join(in_tmp, f"{var}_{TAG}_{RANGE_LABEL}.npy"),
+                    mmap_mode="r",
+                )
+                np.testing.assert_array_equal(bundle.data_array[k], src[3:8])
+
 
 class MaskFileContract(unittest.TestCase):
     """``masks.npz`` is a required dataset artifact built by

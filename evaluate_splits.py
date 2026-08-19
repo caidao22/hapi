@@ -18,10 +18,10 @@ violin medians line up with the table means.
 Sources can be supplied two ways:
 
   1. ``--run_dir DIR`` (back-compat): infers
-       --target DIR/daily_discharge.nc:target_discharge
-       --source hapi=DIR/daily_discharge.nc:model_discharge
-       --source persistence=DIR/daily_discharge.nc:persistence_discharge
-       --source glofas=DIR/daily_discharge.nc:glofas_discharge
+       --target DIR/daily_prognostics.nc:target_discharge
+       --source hapi=DIR/daily_prognostics.nc:model_discharge
+       --source persistence=DIR/daily_prognostics.nc:persistence_discharge
+       --source glofas=DIR/daily_prognostics.nc:glofas_discharge
 
   2. Explicit ``--target PATH:VAR`` plus one or more
      ``--source NAME=PATH:VAR``. Add a new model later by rerunning the script
@@ -43,7 +43,7 @@ output the violin-friendly display names ('flood-active', 'uparea-small', ...)
 are used as the dimension suffixes.
 
 Notes:
-- daily_discharge.nc carries one prediction per (source, valid_date); the
+- daily_prognostics.nc carries one prediction per (source, valid_date); the
   dedupe in inference.evaluate() keeps the first contribution at each valid
   date, mixing rollout leads across dates. Treat the resulting metrics as a
   single mixed-lead snapshot; lead-stratified numbers stay in
@@ -232,7 +232,7 @@ def build_subset_masks_on_grid(lat, lon):
 
 
 def load_thresholds_on_grid(lat, lon, rps=RETURN_PERIODS):
-    """Per-cell GEV return-level thresholds aligned to the daily grid.
+    """Per-cell GloFAS return-level thresholds aligned to the daily grid.
 
     NaN cells are mapped to +inf so they never trigger a positive detection.
     """
@@ -521,11 +521,11 @@ def main():
     parser.add_argument(
         "--run_dir", default=None,
         help="Back-compat shortcut: infer --target + 3 --source flags from "
-             "<run_dir>/daily_discharge.nc",
+             "<run_dir>/daily_prognostics.nc",
     )
     parser.add_argument(
         "--target", default=None,
-        help="Target NetCDF + var: PATH:VARNAME (e.g. .../daily_discharge.nc:target_discharge). "
+        help="Target NetCDF + var: PATH:VARNAME (e.g. .../daily_prognostics.nc:target_discharge). "
              "Ignored if --run_dir is given.",
     )
     parser.add_argument(
@@ -550,7 +550,7 @@ def main():
     args = parser.parse_args()
 
     if args.run_dir is not None:
-        nc_path = os.path.join(args.run_dir, "daily_discharge.nc")
+        nc_path = os.path.join(args.run_dir, "daily_prognostics.nc")
         if not os.path.exists(nc_path):
             sys.exit(f"ERROR: {nc_path} not found")
         args.target = f"{nc_path}:target_discharge"

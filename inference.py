@@ -104,8 +104,13 @@ class inference(trainer):
         self.num_prognostic = config.get("num_prognostic", len(config["in_variables"]) - self.num_forcing - self.num_static)
         self.out_variables = config["in_variables"][:self.num_prognostic]
         self.test_range = parse_test_range(config)
+        # Inference is a single pass over the test range only, so read that
+        # slice directly from inputdir via mmap rather than copying the full
+        # multi-year archive (~170 GB) to scratch. allow_scratch_copy=False
+        # selects the direct-slice branch even when mmapdir is set in the YAML.
         bundle = load_input_data(
-            config, date_range=self.test_range, device=self.device
+            config, date_range=self.test_range, device=self.device,
+            allow_scratch_copy=False,
         )
         data_array = bundle.data_array
         static_fields = bundle.static_fields
@@ -148,6 +153,21 @@ class inference(trainer):
             "to ",
             self.test_dataloader.dataset.dates[-1].astype("datetime64[h]"),
         )
+        # Record the normalization actually in force. train.py prints this at
+        # startup; without the same record on the inference side there is no
+        # way to tell after the fact which stats a set of predictions used, so
+        # a rewritten stats cache changes results with nothing in the log.
+        _ds = self.test_dataloader.dataset
+        print("===========================================================")
+        print("Variable             Center        Scale        Nonzeromins")
+        print("===========================================================")
+        for i, var in enumerate(config["in_variables"]):
+            print(
+                "%-16.16s    %10.3e    %10.3e    %10.3e"
+                % (var, _ds.centers[i], _ds.scales[i], _ds.nonzeromins[i])
+            )
+        print("===========================================================")
+        print(f"stats source: {config['inputdir']}/normalization_stats.npz")
         self.criterion, self.loss_params = build_loss(config, self.device)
         # validation metric (weighted MSE) — prognostic variables only
         pw = config.get("prior_weights")
@@ -164,6 +184,39 @@ class inference(trainer):
                 self._denoise_mask = denoise_mask.to(self.device).view(1, 1, -1, 1, 1)
                 self._denoise_threshold = (0.5 * (nzmins - centers) / scales).to(self.device).view(1, 1, -1, 1, 1)
                 self._denoise_fill = (-centers / scales).to(self.device).view(1, 1, -1, 1, 1)
+        # Optional precipitation-perturbation sensitivity study. Emulates imperfect
+        # NWP forcing at leads >= 2 by perturbing the precipitation field injected at
+        # each fed-back rollout step; the lead-1 forcing (already in the input window)
+        # is left exact, matching the operational forecast-of-forecast setting.
+        #
+        # Following the hydrological-ensemble literature, the perturbation is
+        # MULTIPLICATIVE in physical space and zero-preserving:
+        #     p' = p * exp(eps),   eps ~ N(0, sigma^2)
+        # so dry cells stay dry and the error scales with rainfall intensity. Because
+        # precipitation is stored as log1p(p) with no subsequent standardization, this
+        # is applied as x' = log1p(expm1(x) * exp(eps)).
+        #
+        # eps is correlated in space (Gaussian blur, forcing_noise_smooth grid cells)
+        # and in time across rollout steps (AR(1) with forcing_noise_ar), since
+        # forecast error accumulates coherently rather than as white noise.
+        #
+        # Configured here from the YAML; a sensitivity sweep can re-call
+        # configure_forcing_noise() on this same object to change levels without
+        # rebuilding the model or reloading data, so one entry point runs
+        # identically under `python` (CPU / single GPU) and `torchrun`
+        # (multi-GPU sharded eval) — the process group is created once here,
+        # not once per level.
+        self.configure_forcing_noise(
+            std=config.get("forcing_noise_std", 0.0),
+            smooth=config.get("forcing_noise_smooth", 0.0),
+            ar=config.get("forcing_noise_ar", 0.8),
+            variables=config.get("forcing_noise_variables", ["total_precipitation"]),
+            seed=config.get("forcing_noise_seed", 0),
+        )
+        # Optional persistence forcing (discharge-only ablation): named forcing
+        # channels are held at their last-observed value through the rollout
+        # instead of injected from ground truth. Off by default.
+        self.configure_persistence_forcing(config.get("persist_forcing_variables"))
         self.model = self.get_model()
         self.restore_checkpoint(
             load_best=True, filepath=self.config["outdir"], modelonly=True
@@ -171,81 +224,154 @@ class inference(trainer):
         print("finished loading checkpoint")
         self.model.eval()
 
-    def predict(self, output_path=None):
-        idx_list = []
-        pred_list = []
-        target_list = []
-        n_batches = len(self.test_dataloader)
-        log_every = max(1, n_batches // 50)
+    def configure_forcing_noise(self, std, smooth=0.0, ar=0.8,
+                                variables=None, seed=0):
+        """(Re)configure the precipitation-perturbation sensitivity study on an
+        already-built inference object, without rebuilding the model or
+        reloading data. Calling this once per level lets a sweep reuse a single
+        process group, so the same entry point works under `python` (CPU or
+        single GPU) and `torchrun` (multi-GPU sharded eval) with no per-level
+        re-init. Safe to call repeatedly; ``std <= 0`` disables perturbation."""
+        self.forcing_noise_std = float(std)
+        self.forcing_noise_smooth = float(smooth)
+        self.forcing_noise_ar = float(ar)
+        self.forcing_noise_seed = int(seed)
+        # Which forcing channels to perturb, as indices into the forcing block.
+        # Default: precipitation only (dominant error source; Tang et al. 2023).
+        self._perturb_names = variables or ["total_precipitation"]
+        self._perturb_idx, self._perturb_norm = [], []
+        self._eps_prev = None  # AR(1) state, reset per batch
+        if self.forcing_noise_std <= 0:
+            return
+        forcing_vars = self.config["in_variables"][
+            self.num_prognostic:self.num_prognostic + self.num_forcing]
+        cnorm = self.config.get("custom_norm") or []
+        for j, name in enumerate(forcing_vars):
+            if name in self._perturb_names:
+                self._perturb_idx.append(j)
+                self._perturb_norm.append(
+                    cnorm[self.num_prognostic + j] if cnorm else "std")
+        if not self._perturb_idx:
+            raise ValueError(
+                f"forcing_noise_variables={self._perturb_names} matched no "
+                f"forcing variable; available: {forcing_vars}")
+        self._forcing_noise_gen = torch.Generator(device=self.device)
+        self._forcing_noise_gen.manual_seed(self.forcing_noise_seed)
+        self._forcing_noise_kernel = (
+            self._build_gaussian_kernel(self.forcing_noise_smooth)
+            if self.forcing_noise_smooth > 0 else None)
         if ismain():
-            print(f"predicting {n_batches} batches ({self.config['steps']}-step rollout)...", flush=True)
-        with torch.no_grad():
-            pred_start = timeit.default_timer()
-            for i, (input, target, index) in enumerate(self.test_dataloader):
-                input, target = input.to(self.device), target.to(self.device)
-                for j in range(self.config["steps"]):  # multistep rollout
-                    output = self.model(input)  # input [B T C H W]
-                    if self.masks is not None:
-                        output = output * self.masks[:self.num_prognostic]
-                    # Denoise before feeding back into the next rollout step
-                    if self._denoise_mask is not None:
-                        output = torch.where(
-                            self._denoise_mask & (output < self._denoise_threshold),
-                            self._denoise_fill, output
-                        )
-                    input = torch.cat(
-                        (input[:, 1:], input[:, 0:1]), dim=1
-                    )  # shift the input
-                    input[:, -1, :self.num_prognostic] = output[:, 0]
-                    if self.num_forcing > 0:
-                        input[:, -1, self.num_prognostic:self.num_prognostic + self.num_forcing] = target[:, j, self.num_prognostic:]
-                # keep all prognostic variables at the final rollout step
-                pred_list.append(output[:, -1, :, :, :])
-                target_list.append(target[:, -1, :self.num_prognostic, :, :])
-                idx_list.append(index[:, -1])
-                if ismain() and ((i + 1) % log_every == 0 or i + 1 == n_batches):
-                    elapsed = timeit.default_timer() - pred_start
-                    rate = (i + 1) / max(elapsed, 1e-6)
-                    eta = (n_batches - i - 1) / max(rate, 1e-6)
-                    print(
-                        f"  [{i+1:>5}/{n_batches}] {100*(i+1)/n_batches:5.1f}% "
-                        f"elapsed {elapsed:6.1f}s  rate {rate:5.2f} batch/s  eta {eta:6.1f}s",
-                        flush=True,
-                    )
-            pred_end = timeit.default_timer()
-            idx = torch.cat(idx_list, dim=0)
-            pred = torch.cat(pred_list, dim=0)
-            target = torch.cat(target_list, dim=0)
-            if self.conn.isdistributed:
-                idx_all = all_gather_varlen(idx, device=self.device)
-                pred_all = all_gather_varlen(pred, device=self.device)
-                target_all = all_gather_varlen(target, device=self.device)
-                idx = torch.cat(idx_all)
-                pred = torch.cat(pred_all)
-                target = torch.cat(target_all)
-            if ismain():
-                idx_sorted, order = torch.sort(idx)
-                pred_sorted = pred[order].cpu().numpy()
-                target_sorted = target[order].cpu().numpy()
-                dates = self.test_dataloader.dataset.dates[idx_sorted]
-                print("Time elapsed: %8.3f sec" % (pred_end - pred_start))
-                data_vars = {}
-                for k, name in enumerate(self.out_variables):
-                    data_vars[f"{name}_pred"] = (("TIME", "LAT", "LON"), pred_sorted[:, k])
-                    data_vars[f"{name}_target"] = (("TIME", "LAT", "LON"), target_sorted[:, k])
-                ds = xr.Dataset(
-                    data_vars=data_vars,
-                    coords={"TIME": dates, "LAT": self.lat, "LON": self.lon},
-                )
-                encoding = {
-                    var: {"zlib": True, "complevel": 4, "_FillValue": np.nan}
-                    for var in ds.data_vars
-                }
-                if output_path is None:
-                    output_path = os.path.join(self.config.get("outdir", "."), "inference_output.nc")
-                os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
-                ds.to_netcdf(output_path, encoding=encoding)
-                print(f"saved inference output to {output_path}")
+            print(f"Precip perturbation enabled: sigma={self.forcing_noise_std} "
+                  f"(multiplicative, log-space), vars="
+                  f"{[forcing_vars[j] for j in self._perturb_idx]} "
+                  f"norm={self._perturb_norm}, smooth={self.forcing_noise_smooth} px, "
+                  f"AR(1)={self.forcing_noise_ar}, seed={self.forcing_noise_seed}")
+
+    def configure_persistence_forcing(self, variables=None):
+        """Hold the named forcing channels at their last-observed (analysis-time)
+        value through the whole rollout instead of injecting ground truth.
+
+        Used for the fair discharge-only ablation: the land-surface variables the
+        discharge-only model does not predict (runoff_water_equivalent,
+        snow_depth_water_equivalent, soil_wetness_index) are assumed to persist
+        rather than being handed their true future state, which the 4-variable
+        model must instead predict autoregressively. Atmospheric forcings still
+        get ground truth. Empty/None disables it (default; nothing changes).
+
+        Populates ``self._persist_ch``: channel indices (in the full variable
+        stack) whose analysis-time value is snapshotted at each batch start and
+        written back over the ground-truth forcing at every rollout step.
+        """
+        names = list(variables or [])
+        self._persist_ch = []
+        if not names:
+            return
+        forcing_vars = self.config["in_variables"][
+            self.num_prognostic : self.num_prognostic + self.num_forcing]
+        for j, name in enumerate(forcing_vars):
+            if name in names:
+                self._persist_ch.append(self.num_prognostic + j)
+        if not self._persist_ch:
+            raise ValueError(
+                f"persist_forcing_variables={names} matched no forcing "
+                f"variable; available: {forcing_vars}")
+        if ismain():
+            persisted = [self.config["in_variables"][c] for c in self._persist_ch]
+            print(f"Persistence forcing enabled for: {persisted} "
+                  f"(held at last-observed value through rollout)")
+
+    def _build_gaussian_kernel(self, sigma):
+        """1D separable Gaussian kernel (as a (1,1,k) tensor) for spatial blur."""
+        radius = max(1, int(round(3 * sigma)))
+        x = torch.arange(-radius, radius + 1, dtype=torch.float32, device=self.device)
+        k = torch.exp(-0.5 * (x / sigma) ** 2)
+        k = k / k.sum()
+        return k.view(1, 1, -1)
+
+    def _spatial_field(self, shape, dtype):
+        """Unit-variance Gaussian field of ``shape`` (B, n, H, W), spatially
+        correlated when a smoothing kernel is configured."""
+        z = torch.randn(shape, generator=self._forcing_noise_gen,
+                        device=self.device, dtype=dtype)
+        if self._forcing_noise_kernel is None:
+            return z
+        import torch.nn.functional as F
+        k = self._forcing_noise_kernel.to(dtype)
+        r = k.shape[-1] // 2
+        B, C, H, W = z.shape
+        x = z.reshape(B * C, 1, H, W)
+        x = F.conv2d(F.pad(x, (r, r, 0, 0), mode="reflect"), k.view(1, 1, 1, -1))
+        x = F.conv2d(F.pad(x, (0, 0, r, r), mode="reflect"), k.view(1, 1, -1, 1))
+        x = x.reshape(B, C, H, W)
+        # blurring shrinks variance; renormalize to unit marginal std
+        return x / x.std().clamp_min(1e-6)
+
+    def reset_forcing_noise(self):
+        """Clear the AR(1) state so each batch starts a fresh error trajectory."""
+        self._eps_prev = None
+
+    def _apply_precip_perturbation(self, forcing):
+        """Multiplicative, zero-preserving perturbation of selected forcing
+        channels. ``forcing`` is (B, C_forcing, H, W) in normalized space and is
+        returned perturbed (not modified in place).
+
+        For log1p channels the physical field is p = expm1(x), so
+            p' = p * exp(eps)  =>  x' = log1p(expm1(x) * exp(eps)),
+        which leaves p = 0 cells untouched. For std-normalized channels the same
+        multiplicative factor is applied in physical space via denormalize /
+        renormalize. eps is AR(1) in rollout step and correlated in space.
+        """
+        B, _, H, W = forcing.shape
+        n = len(self._perturb_idx)
+        innov = self._spatial_field((B, n, H, W), forcing.dtype)
+        a = self.forcing_noise_ar
+        if self._eps_prev is None or self._eps_prev.shape != innov.shape:
+            eps = innov                      # stationary start
+        else:
+            eps = a * self._eps_prev + (1.0 - a ** 2) ** 0.5 * innov
+        self._eps_prev = eps
+        factor = torch.exp(self.forcing_noise_std * eps)
+
+        out = forcing.clone()
+        for i, (j, norm) in enumerate(zip(self._perturb_idx, self._perturb_norm)):
+            if norm == "log1p":
+                p = torch.expm1(out[:, j]).clamp_min(0.0)
+                out[:, j] = torch.log1p(p * factor[:, i])
+            elif norm == "std":
+                c = self._forcing_center(j).to(out.device)
+                s = self._forcing_scale(j).to(out.device)
+                p = out[:, j] * s + c
+                out[:, j] = (p * factor[:, i] - c) / s
+            else:
+                # minmax / na: multiplicative scaling is not meaningful; skip
+                continue
+        return out
+
+    def _forcing_center(self, j):
+        return self.test_dataloader.dataset.centers[self.num_prognostic + j]
+
+    def _forcing_scale(self, j):
+        return self.test_dataloader.dataset.scales[self.num_prognostic + j]
 
 
     # ------------------------------------------------------------------
@@ -296,8 +422,22 @@ class inference(trainer):
         """``threshold_dir`` defaults to ``config['inputdir']`` so the flood
         threshold NetCDFs come from the same dataset folder as the input
         arrays (and are aligned to that grid). ``daily_output_path`` defaults
-        to ``daily_discharge.nc`` next to the metrics CSV. Per-day arrays
-        are always written."""
+        to ``daily_prognostics.nc`` next to the metrics CSV. Per-day arrays
+        are always written.
+
+        Every prognostic channel is scored, not just discharge. Each is one
+        more entry in ``sources`` (see ``src_spec``), so they share the same
+        accumulators, gather, and output files:
+
+        * ``evaluation_metrics.csv``: rows with ``source = hapi/<variable>``
+        * ``daily_prognostics.nc``: ``<variable>_pred`` / ``<variable>_target``
+
+        The set is ``out_variables[:num_prognostic]``, so it is
+        config-dependent (4 for role-aware, 1 for discharge-only) -- never
+        hard-code it; the run prints the list. Discharge is re-registered as
+        ``hapi/<discharge>``: a self-check whose continuous rows must match
+        the plain ``hapi`` ones.
+        """
         if threshold_dir is None:
             threshold_dir = self.config["inputdir"]
         """Stream the test set through the model and report per-lead-time
@@ -311,7 +451,25 @@ class inference(trainer):
         steps = self.config["steps"]
         n_rp = len(return_periods)
 
-        thresholds = self._load_flood_thresholds(return_periods, threshold_dir)  # (n_rp, H, W)
+        # Flood-detection metrics need the GloFAS return-level files (ECMWF's
+        # Gumbel/L-moments fits to the v4 reanalysis, not fitted here). Those do not
+        # exist for a grid or region whose thresholds have not been fitted, and
+        # that must not stop an inference run -- this is the only path that
+        # writes prediction fields, so a missing threshold set degrades to
+        # continuous metrics rather than failing. Partial coverage is still an
+        # error: scoring a silent subset of return periods is worse than
+        # stopping, so _load_flood_thresholds keeps raising in that case.
+        have = [rp for rp in return_periods if os.path.isfile(os.path.join(
+            threshold_dir, f"flood_threshold_glofas_v4_rl_{rp}.nc"))]
+        if have:
+            thresholds = self._load_flood_thresholds(return_periods, threshold_dir)  # (n_rp, H, W)
+        else:
+            thresholds = None
+            if ismain():
+                print(f"WARNING: no flood_threshold_glofas_v4_rl_*.nc under "
+                      f"{threshold_dir} -- skipping flood-detection metrics; "
+                      f"writing continuous metrics and prediction fields only.",
+                      flush=True)
         # Evaluate over the per-channel discharge mask (`np.any(arr != 0)`
         # over the dataset). On CONUS this is a strict subset of GloFAS's
         # mask_valid; the difference is always-zero pixels that contribute
@@ -357,6 +515,34 @@ class inference(trainer):
                     )
         sources = ("hapi", "persistence") + (("glofas",) if glofas_arr_np is not None else ())
 
+        # One entry per scored series, baselines and prognostics alike, so all
+        # share one accumulator, gather, and writer. `thresholds=None` means
+        # continuous-only: the return levels are discharge-specific.
+        src_spec = {s: {"mask": valid_mask, "nvalid": n_valid_per_sample,
+                        "thresholds": thresholds, "field": "discharge"}
+                    for s in sources}
+        extra = []
+        for k in range(self.num_prognostic):
+            mk = self.masks[k].bool()
+            nvk = int(mk.sum().item())
+            name = self.out_variables[k]
+            if nvk == 0:      # all-zero channel: NSE/KGE would be 0/0
+                if ismain():
+                    print(f"  skipping prognostic '{name}': mask is empty",
+                          flush=True)
+                continue
+            key = f"hapi/{name}"
+            src_spec[key] = {"mask": mk, "nvalid": nvk, "thresholds": None,
+                             "field": name, "channel": k}
+            extra.append(key)
+        prog_sources = tuple(extra)
+        sources = sources + prog_sources
+        if ismain():
+            # The list, not just a count -- the set is config-dependent, so
+            # this is the record of what these outputs cover.
+            print(f"  prognostics scored ({len(extra)}): "
+                  f"{[src_spec[s]['field'] for s in extra]}", flush=True)
+
         def _make_accumulators():
             return {
                 "tp": torch.zeros(steps, n_rp, dtype=torch.int64, device=self.device),
@@ -376,10 +562,12 @@ class inference(trainer):
         acc = {s: _make_accumulators() for s in sources}
 
         ds_dataset = self.test_dataloader.dataset
-        m2 = valid_mask  # (H, W)
-        m4 = valid_mask.unsqueeze(0).unsqueeze(0)  # (1, 1, H, W) for broadcasting
+        for _sp in src_spec.values():
+            _sp["m2"] = _sp["mask"]                            # (H, W)
+            _sp["m4"] = _sp["mask"].unsqueeze(0).unsqueeze(0)  # (1, 1, H, W)
 
-        def _accumulate(a, j, pred_phys, tgt_phys):
+        def _accumulate(a, j, pred_phys, tgt_phys, spec):
+            m2, m4 = spec["m2"], spec["m4"]
             pred_m = pred_phys * m2
             tgt_m = tgt_phys * m2
             diff_m = (pred_phys - tgt_phys) * m2
@@ -390,10 +578,13 @@ class inference(trainer):
             a["sum_pt"][j] += (pred_m * tgt_m).sum(dtype=torch.float64)
             a["sum_abs"][j] += diff_m.abs().sum(dtype=torch.float64)
             a["sum_sq"][j] += (diff_m * diff_m).sum(dtype=torch.float64)
-            a["n_cells"][j] += pred_phys.shape[0] * n_valid_per_sample
+            a["n_cells"][j] += pred_phys.shape[0] * spec["nvalid"]
 
-            pred_ev = pred_phys.unsqueeze(1) >= thresholds.unsqueeze(0)  # (B, n_rp, H, W)
-            tgt_ev = tgt_phys.unsqueeze(1) >= thresholds.unsqueeze(0)
+            thr = spec["thresholds"]
+            if thr is None:      # continuous-only series (non-discharge)
+                return
+            pred_ev = pred_phys.unsqueeze(1) >= thr.unsqueeze(0)  # (B, n_rp, H, W)
+            tgt_ev = tgt_phys.unsqueeze(1) >= thr.unsqueeze(0)
             a["tp"][j] += (pred_ev & tgt_ev & m4).sum(dim=(0, 2, 3))
             a["fp"][j] += (pred_ev & ~tgt_ev & m4).sum(dim=(0, 2, 3))
             a["fn"][j] += (~pred_ev & tgt_ev & m4).sum(dim=(0, 2, 3))
@@ -403,8 +594,13 @@ class inference(trainer):
         # daily[s]["idx"]  : list of (n_local,) int64 dataset indices (valid date)
         # daily[s]["lead"] : list of (n_local,) int64 rollout lead (1..steps)
         # daily[s]["arr"]  : list of (n_local, H, W) float32 prediction arrays
-        # GloFAS only emits rows for the leads it covers.
-        daily = {s: {"idx": [], "lead": [], "arr": []} for s in (sources + ("target",))}
+        # GloFAS only emits rows for the leads it covers. Prognostic targets
+        # get keys so they ride the same gather; discharge is excluded because
+        # "hapi"/"target" already carry it.
+        daily_keys = sources + ("target",) + tuple(
+            f"target/{src_spec[s]['field']}" for s in prog_sources
+            if src_spec[s]["channel"] != d_idx)
+        daily = {s: {"idx": [], "lead": [], "arr": []} for s in daily_keys}
 
         eval_start = timeit.default_timer()
         n_batches = len(self.test_dataloader)
@@ -418,6 +614,11 @@ class inference(trainer):
         with torch.no_grad():
             for bi, (input, target, target_idx) in enumerate(self.test_dataloader):
                 input, target = input.to(self.device), target.to(self.device)
+                if self.forcing_noise_std > 0:
+                    self.reset_forcing_noise()
+                # Snapshot analysis-time value of any persistence-forced channels
+                persist_vals = (input[:, -1, self._persist_ch].clone()
+                                if self._persist_ch else None)
                 # Persistence baseline: last observed discharge frame at time t,
                 # reused as the prediction for every lead.
                 pers_norm = input[:, -1, d_idx : d_idx + 1].clone()  # (B, 1, H, W)
@@ -473,10 +674,30 @@ class inference(trainer):
                             flush=True,
                         )
 
-                    _accumulate(acc["hapi"], j, pred_phys, tgt_phys)
-                    _accumulate(acc["persistence"], j, pers_phys, tgt_phys)
+                    _accumulate(acc["hapi"], j, pred_phys, tgt_phys,
+                                src_spec["hapi"])
+                    _accumulate(acc["persistence"], j, pers_phys, tgt_phys,
+                                src_spec["persistence"])
                     valid_idx_j = target_idx[:, j].cpu().numpy().astype(np.int64)
                     lead_j = np.full(len(valid_idx_j), j + 1, dtype=np.int64)
+
+                    # Other channels of the same `output` / `target[:, j]`.
+                    for s in prog_sources:
+                        spec = src_spec[s]
+                        ks = slice(spec["channel"], spec["channel"] + 1)
+                        p_phys = ds_dataset._custom_denormalize(
+                            output[:, 0, ks], ks)[:, 0]
+                        t_phys = ds_dataset._custom_denormalize(
+                            target[:, j, ks], ks)[:, 0]
+                        _accumulate(acc[s], j, p_phys, t_phys, spec)
+                        if spec["channel"] == d_idx:
+                            continue   # discharge fields already stored below
+                        for key, arr in ((s, p_phys), (f"target/{spec['field']}",
+                                                       t_phys)):
+                            daily[key]["idx"].append(valid_idx_j)
+                            daily[key]["lead"].append(lead_j)
+                            daily[key]["arr"].append(
+                                arr.detach().cpu().numpy().astype(np.float32))
                     daily["hapi"]["idx"].append(valid_idx_j)
                     daily["hapi"]["lead"].append(lead_j)
                     daily["hapi"]["arr"].append(pred_phys.detach().cpu().numpy().astype(np.float32))
@@ -488,7 +709,7 @@ class inference(trainer):
                     daily["target"]["arr"].append(tgt_phys.detach().cpu().numpy().astype(np.float32))
                     if glofas_phys_per_lead is not None and j < n_glofas_leads:
                         gph = glofas_phys_per_lead[:, j]
-                        if bi == 0 and ismain():
+                        if bi == 0 and ismain() and thresholds is not None:
                             gv = gph[:, valid_mask]
                             tg = tgt_phys[:, valid_mask]
                             thr2d = thresholds[0]                         # (H, W)
@@ -546,7 +767,8 @@ class inference(trainer):
                                 f"    cell-level events: tgt_ev={int(tgt_ev_v.sum().item())} gfs_ev={int(gph_ev_v.sum().item())} TP={tp_v} FN={fn_v} FP={fp_v}",
                                 flush=True,
                             )
-                        _accumulate(acc["glofas"], j, gph, tgt_phys)
+                        _accumulate(acc["glofas"], j, gph, tgt_phys,
+                                    src_spec["glofas"])
                         daily["glofas"]["idx"].append(valid_idx_j)
                         daily["glofas"]["lead"].append(lead_j)
                         daily["glofas"]["arr"].append(gph.detach().cpu().numpy().astype(np.float32))
@@ -555,9 +777,12 @@ class inference(trainer):
                     input = torch.cat((input[:, 1:], input[:, 0:1]), dim=1)
                     input[:, -1, : self.num_prognostic] = output[:, 0]
                     if self.num_forcing > 0:
-                        input[:, -1, self.num_prognostic : self.num_prognostic + self.num_forcing] = target[
-                            :, j, self.num_prognostic :
-                        ]
+                        forcing = target[:, j, self.num_prognostic :]
+                        if getattr(self, "forcing_noise_std", 0.0) > 0:
+                            forcing = self._apply_precip_perturbation(forcing)
+                        input[:, -1, self.num_prognostic : self.num_prognostic + self.num_forcing] = forcing
+                        if self._persist_ch:  # override with held analysis-time value
+                            input[:, -1, self._persist_ch] = persist_vals
 
                 if ismain() and ((bi + 1) % log_every == 0 or bi + 1 == n_batches):
                     elapsed = timeit.default_timer() - eval_start
@@ -642,7 +867,8 @@ class inference(trainer):
         elapsed = eval_end - eval_start
         print(f"\n=== Evaluation summary (elapsed: {elapsed:.1f}s, valid pixels/sample: {n_valid_per_sample}) ===")
         print("\nContinuous metrics on river discharge (physical units):")
-        print(f"{'source':>12} {'lead':>5} {'RMSE':>12} {'MAE':>12} {'NSE':>10} {'KGE':>10}")
+        # Wide `source` column: `hapi/<variable>` names run to ~32 chars.
+        print(f"{'source':>40} {'lead':>5} {'RMSE':>12} {'MAE':>12} {'NSE':>10} {'KGE':>10}")
         # `acc[s]["n_cells"][j] == 0` means source s has no data at lead j+1
         # (e.g., GloFAS has only 24/48/72h leads). Skip those rows everywhere.
         has_data = {s: [int(acc[s]["n_cells"][j].item()) > 0 for j in range(steps)] for s in sources}
@@ -651,7 +877,7 @@ class inference(trainer):
             for j in range(steps):
                 if not has_data[s][j]:
                     continue
-                print(f"{s:>12} {j+1:>5} {m['rmse'][j].item():>12.4f} {m['mae'][j].item():>12.4f} "
+                print(f"{s:>40} {j+1:>5} {m['rmse'][j].item():>12.4f} {m['mae'][j].item():>12.4f} "
                       f"{m['nse'][j].item():>10.4f} {m['kge'][j].item():>10.4f}")
 
         print("\nCategorical metrics by return period (pooled over CONUS pixels):")
@@ -659,7 +885,7 @@ class inference(trainer):
             print(f"\n  lead_time = {j+1} day(s)")
             print(f"  {'source':>12} {'RP(yr)':>8} {'F1':>8} {'POD':>8} {'FAR':>8} {'CSI':>8} {'TP':>10} {'FP':>10} {'FN':>10}")
             for s in sources:
-                if not has_data[s][j]:
+                if not has_data[s][j] or src_spec[s]["thresholds"] is None:
                     continue
                 m = metrics[s]
                 for k, rp in enumerate(return_periods):
@@ -684,15 +910,26 @@ class inference(trainer):
             all_lead_set = set()
             for s, (idx_all, lead_all, _) in daily_gathered.items():
                 all_idx_set.update(idx_all.tolist())
-                if s != "target":
+                if not (s == "target" or s.startswith("target/")):
                     all_lead_set.update(lead_all.tolist())
             all_idx_np = np.array(sorted(all_idx_set), dtype=np.int64)
             all_leads = np.array(sorted(all_lead_set), dtype=np.int64)
             T = len(all_idx_np); L = len(all_leads)
 
             data_vars = {}
+            def _var_name(s):
+                """Baselines keep the legacy `<source>_discharge` names; the
+                extra prognostics become `<variable>_pred` / `_target`."""
+                if s.startswith("hapi/"):
+                    return f"{s.split('/', 1)[1]}_pred"
+                if s.startswith("target/"):
+                    return f"{s.split('/', 1)[1]}_target"
+                return f"{s}_discharge"
+
             for s, (idx_all, lead_all, arr_all) in daily_gathered.items():
-                if s == "target":
+                # Targets are lead-independent: the truth at a valid date is
+                # the same whichever rollout step produced it.
+                if s == "target" or s.startswith("target/"):
                     # Dedupe per valid date (target is lead-independent).
                     order = np.argsort(idx_all, kind="stable")
                     idx_s = idx_all[order]; arr_s = arr_all[order]
@@ -701,13 +938,13 @@ class inference(trainer):
                     full = np.full((T, H_full, W_full), np.nan, dtype=np.float32)
                     pos = np.searchsorted(all_idx_np, idx_s)
                     full[pos] = arr_s
-                    data_vars[f"{s}_discharge"] = (("TIME", "LAT", "LON"), full)
+                    data_vars[_var_name(s)] = (("TIME", "LAT", "LON"), full)
                 else:
                     full = np.full((T, L, H_full, W_full), np.nan, dtype=np.float32)
                     t_pos = np.searchsorted(all_idx_np, idx_all)
                     l_pos = np.searchsorted(all_leads, lead_all)
                     full[t_pos, l_pos] = arr_all
-                    data_vars[f"{s}_discharge"] = (("TIME", "LEAD", "LAT", "LON"), full)
+                    data_vars[_var_name(s)] = (("TIME", "LEAD", "LAT", "LON"), full)
             dates_out = ds_dates[all_idx_np]
             ds_daily = xr.Dataset(
                 data_vars=data_vars,
@@ -716,7 +953,7 @@ class inference(trainer):
             )
             if daily_output_path is None:
                 daily_output_path = os.path.join(
-                    self.config.get("outdir", "."), "daily_discharge.nc"
+                    self.config.get("outdir", "."), "daily_prognostics.nc"
                 )
             os.makedirs(os.path.dirname(daily_output_path) or ".", exist_ok=True)
             encoding = {
@@ -745,6 +982,10 @@ class inference(trainer):
                     w.writerow([s, lt, "", "MAE", f"{m['mae'][j].item():.6f}"])
                     w.writerow([s, lt, "", "NSE", f"{m['nse'][j].item():.6f}"])
                     w.writerow([s, lt, "", "KGE", f"{m['kge'][j].item():.6f}"])
+                    if src_spec[s]["thresholds"] is None:
+                        # No return levels -> contingency counters are all
+                        # zero; emitting F1/POD would report 0.0 as a value.
+                        continue
                     for k, rp in enumerate(return_periods):
                         w.writerow([s, lt, rp, "F1", f"{m['f1'][j,k].item():.6f}"])
                         w.writerow([s, lt, rp, "POD", f"{m['pod'][j,k].item():.6f}"])
@@ -762,15 +1003,18 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--yaml_config", default="./config/singlestep.yaml", type=str)
     parser.add_argument("--evaluate", action="store_true",
-                        help="Run threshold-based + continuous evaluation (model and persistence baseline) "
-                             "instead of saving predictions.")
-    parser.add_argument("--predict_and_evaluate", action="store_true",
-                        help="Save the predictions NetCDF and then run the evaluation.")
+                        help="Accepted for backward compatibility; evaluation is now the only "
+                             "and default behaviour. Scores every prognostic variable, not just "
+                             "discharge: the extra ones appear as source='hapi/<variable>' in "
+                             "evaluation_metrics.csv and as {var}_pred/{var}_target in "
+                             "daily_prognostics.nc. Where the GloFAS return-level files are absent, "
+                             "flood-detection metrics are skipped and continuous metrics and "
+                             "prediction fields are still written.")
     parser.add_argument("--steps", type=int, default=None,
                         help="Override the YAML's 'steps' (rollout depth) at inference time. "
                              "Lets a model trained with steps=1 be rolled out for any depth at "
                              "evaluation, producing predictions at leads 1..steps in "
-                             "daily_discharge.nc. If omitted, the YAML's steps is used.")
+                             "daily_prognostics.nc. If omitted, the YAML's steps is used.")
     args = parser.parse_args()
 
     config = load_yaml_config(args.yaml_config)
@@ -779,10 +1023,8 @@ if __name__ == "__main__":
     if args.steps is not None:
         config["steps"] = args.steps
     infer = inference(config, args)
-    if args.evaluate:
-        infer.evaluate()
-    elif args.predict_and_evaluate:
-        infer.predict()
-        infer.evaluate()
-    else:
-        infer.predict()
+    # evaluate() is the only writer now. It supersedes the former predict():
+    # same prediction fields, plus every rollout lead, plus the persistence and
+    # GloFAS baselines, in physical units. predict() wrote normalized values,
+    # which made any metric derived from its NetCDF silently incomparable.
+    infer.evaluate()
