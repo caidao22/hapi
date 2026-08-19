@@ -24,7 +24,7 @@ parser.add_argument(
 )
 parser.add_argument(
     "--streamflow_variables",
-    nargs="+",
+    nargs="*",
     default=None,
     help="LIS/GloFAS variable names to preprocess. Use 'all' to export every variable found in the first requested year.",
 )
@@ -71,6 +71,41 @@ start_year = date_start.year
 end_year = date_end.year
 years_list = list(range(start_year, end_year + 1))
 date_range_label = args.date_range
+
+# Whether a field is accumulated or instantaneous is DECLARED BY THE GRIB, in
+# the `stepType` key. Read that rather than guessing. The original defect here
+# inferred "accumulated" from "has a step dimension", which is a property of
+# how the file is laid out, not of what the field means: ERA5-Land ships
+# 2m_temperature with 24 hourly steps but it is a state, so it fell into the
+# decumulation branch and what got stored was the step-24 snapshot (00 UTC,
+# late afternoon over CONUS) rather than the daily mean -- a +2.9 K bias with
+# a 39% inflated standard deviation, and plausible enough to survive 20 years.
+STEP_TYPE_ACCUM = "accum"
+STEP_TYPE_INSTANT = "instant"
+
+
+def resolve_step_type(varname, da):
+    """Return 'accum' or 'instant' from the GRIB's own declaration.
+
+    Raises rather than defaulting. An absent or unrecognised stepType means we
+    do not know how to aggregate the field, and guessing is exactly what
+    produced the 2m_temperature defect. Silence on an unknown type would put
+    a plausible-looking but wrong array on disk.
+    """
+    step_type = da.attrs.get("GRIB_stepType")
+    if step_type is None:
+        raise ValueError(
+            f"{varname}: GRIB_stepType is absent, so whether the field is "
+            f"accumulated or instantaneous cannot be determined. Inspect the "
+            f"source; do not infer it from the array shape."
+        )
+    if step_type not in (STEP_TYPE_ACCUM, STEP_TYPE_INSTANT):
+        raise ValueError(
+            f"{varname}: unhandled GRIB_stepType {step_type!r} (expected "
+            f"{STEP_TYPE_ACCUM!r} or {STEP_TYPE_INSTANT!r}). Aggregation for "
+            f"this type is not implemented."
+        )
+    return step_type
 
 DEFAULT_ERA5_VARIABLES = [
     "runoff",
@@ -191,13 +226,31 @@ def process_era5_variable(varname):
                     ds1_slice = ds1[var].sel(
                         time=slice(str(year_slice_start.date()), str(year_slice_end.date()))
                     ).load()
-                    if (
-                        ds1_slice.data.ndim == 4
-                    ):  # data with step (1-24) are accumulated hourly and reset daily
-                        # decumulate data to every n hours
+                    # Layout (does the array carry a step axis?) and semantics
+                    # (is the field accumulated?) are independent questions. The
+                    # first is a property of the array; the second the GRIB tells
+                    # us. Conflating them is what broke 2m_temperature.
+                    has_step = ds1_slice.data.ndim == 4
+                    accumulated = (
+                        resolve_step_type(varname, ds1[var]) == STEP_TYPE_ACCUM
+                    )
+                    if has_step and accumulated:
+                        # steps 1..n accumulate from 00 UTC and reset daily, so the
+                        # step-n value IS the daily total
                         ds1_slice_data = np.diff(
                             ds1_slice.data[:, n - 1 :: n, :, :], axis=1, prepend=0
                         )  # must be one liner, there is a bug if done with multiple steps
+                    elif has_step:
+                        # instantaneous field carried on a step axis: average it
+                        ds1_slice_data = np.nanmean(
+                            ds1_slice.data, axis=1, keepdims=True
+                        )
+                    elif accumulated:
+                        raise ValueError(
+                            f"{varname} is declared accumulated but its file has no "
+                            f"step dimension; summing a flattened hourly axis is not "
+                            f"implemented. Check the source before assuming a rule."
+                        )
                     else:
                         ds1_slice_data = np.nanmean(
                             ds1_slice.data.reshape(
@@ -208,9 +261,15 @@ def process_era5_variable(varname):
                     data3d = ds1_slice_data.reshape(
                         -1, ds1_slice_data.shape[-2], ds1_slice_data.shape[-1]
                     )  # flatten time and (possible) step dimensions
-                    if varname != "2m_temperature" and np.nanmin(data3d) < 0:
-                        print(f"[{varname}] clipping negative values for year {year}", flush=True)
-                        data3d = data3d.clip(0)
+                    # Clip numerical noise only. Physically signed fields (ERA5-Land
+                    # evaporation is negative by convention) are orders of magnitude
+                    # more negative than the ~1e-8 residue regridding leaves behind.
+                    worst = np.nanmin(data3d)
+                    if worst < 0:
+                        if worst < -1e-4 * np.nanmax(np.abs(data3d)):
+                            print(f"[{varname}] keeping physical negatives (min={worst:.4g})", flush=True)
+                        else:
+                            data3d = data3d.clip(0)
                     elapsed = time.time() - t0
                     print(f"[{varname}] year {year} var {var} max={np.nanmax(data3d):.4g} ({elapsed:.1f}s)", flush=True)
                     data_list.append(np.asarray(np.nan_to_num(data3d), dtype=np.float32))
