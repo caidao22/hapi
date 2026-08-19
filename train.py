@@ -576,9 +576,15 @@ class trainer:
         )  # frequency of printing the details
         # Choose variables for loss calculations
         self.criterion, self.loss_params = build_loss(config, self.device)
-        if self.loss_params is not None and config.get("fine_tune", False):
-            # Freeze uncertainty weights during finetuning: forces the model to
-            # reduce multi-step rollout error rather than inflating σ² to absorb it
+        # Freeze uncertainty weights during finetuning: forces the model to
+        # reduce multi-step rollout error rather than inflating σ² to absorb it.
+        # `freeze_log_vars` overrides explicitly, so the loss-form ablation can
+        # pin the log-scales at fixed values during single-step pretraining too
+        # (fixed-precision arm: same weighting as the learned equilibrium, but
+        # not learned). Defaults to the fine_tune behaviour when unset.
+        if self.loss_params is not None and config.get(
+            "freeze_log_vars", config.get("fine_tune", False)
+        ):
             self.loss_params.requires_grad_(False)
         # Optional Binned Spectral Power loss for fine-tuning (arXiv:2502.00472).
         # Mask is applied in physical space before the FFT so the spectrum
