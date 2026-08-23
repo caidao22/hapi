@@ -94,8 +94,8 @@ Two common schema families exist in this repo:
 Role-aware patch embedding keeps prognostic / forcing / static branches separate until after role-specific patch projection, then fuses them before the backbone. It works for both `swinv2` and `swinrope`.
 
 ### Training Loop (train.py)
-- Multi-step autoregressive rollout uses the pushforward trick: intermediate steps run with `torch.no_grad()`, only the final step is differentiated. Memory stays constant regardless of rollout length
-- Loss computed on the final rollout step only; denoising applied at intermediate steps before feed-back (matches inference), not at the last step (preserves full gradient signal)
+- Multi-step autoregressive rollout backpropagates through every step, so memory grows with rollout length. The pushforward trick — `detach()` on intermediates, which would make it constant — is present but commented out in `train.py`
+- Loss computed on the final rollout step only; zero thresholding applied at intermediate steps before feed-back (matches inference), not at the last step (preserves full gradient signal)
 - Training table shows per-variable loss for each rollout step (single column for `steps=1`, one column per step for `steps>1`)
 - Validation reports per-step physical RMSE; `val_discharge_rmse` is the average across steps, `val_discharge_rmse_step1` is logged separately when `steps>1` for comparison with single-step training
 - Loss accumulated on GPU via `loss.detach()` (no per-step `loss.item()` sync barrier), single `.item()` at epoch end
@@ -242,6 +242,45 @@ Model params nested under `parameters`: `model`, `patch_size`, `embed_dim`, `win
 ## Key Conventions
 
 - Data files: `{variable}_{step_interval_tag}_{file_label}.npy` with shape `(T, H, W)`
-- Masks: zero-padded regions outside CONUS are masked from loss
-- Denoising: predictions below half the nonzero minimum (in normalized space) are clamped to the normalized zero value
+- Masks: zero-padded regions outside CONUS are masked from loss. `masks.npz`
+  (built by `data/build_dataset_masks.py`) means **"nonzero somewhere"**, not a
+  geographic domain — it infers validity from `0` being the out-of-domain fill.
+  That is what the `physical_min` sign split above turns on
+- Physical bounds (`dataloader.build_bound_params` → `PhysicalBounds.apply`):
+  prognostic channels are clipped to **declared** per-variable bounds at every
+  rollout feedback step, in training and inference alike. Each side is
+  optional; `null` or absent leaves it unenforced.
+
+  ```yaml
+  - name: soil_wetness_index
+    role: prognostic
+    norm: minmax
+    physical_min: 0.0
+    physical_max: 1.0
+  ```
+
+  **Floor — a snap.** Anything below the midpoint between `physical_min` and
+  the first value observed above it goes to `physical_min`, snapping
+  sub-resolution positives onto the zero atom the targets carry (34% of
+  discharge cells). Which statistic gives "the first value above" turns on the
+  sign, since `0` means three things: padding, outside-the-mask, and the floor.
+
+  | case | first value above |
+  |---|---|
+  | data clear of the floor | `mins` |
+  | floor `== 0` | `nzmins` |
+  | floor `> 0` | scanned at startup (`0` is then only padding) |
+  | floor `< 0` | **rejected** — a real `0` is indistinguishable from padding |
+
+  **Ceiling — a plain clip.** Only values past `physical_max` move; snapping up
+  would be wrong where no target reaches it (SWI maxes at 0.98833).
+
+  Bounds are **declared, not inferred** — a sample minimum is not a bound.
+  `_check_data_respects_bounds` raises with no tolerance if the data
+  contradicts one; clamp float artifacts at preprocessing instead. Constants
+  come from `ds.norm_func`, not `(x - center) / scale`, which is wrong for
+  `log1p`. Callers re-mask after `apply()`, or a nonzero `lo_fill` overwrites
+  the padding. Caveat: at inference the two halves see different data -- the
+  check reads the cached train extrema, the scan reads the test slice (and
+  prints a `[bounds]` line).
 - mlp_ratio: uniform `[4,4,4]` across stages converges faster than `[2,4,4]`; the memory savings from shrinking the first stage MLP are not worth the convergence cost

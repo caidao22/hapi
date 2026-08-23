@@ -14,7 +14,7 @@ import random
 import wandb
 
 from lr_scheduler import build_scheduler
-from dataloader import get_train_val_dataloaders
+from dataloader import get_train_val_dataloaders, build_bound_params
 from input_data import load_input_data
 from config_utils import (
     load_yaml_config,
@@ -557,20 +557,31 @@ class trainer:
             masks=self.masks.to("cpu"),
             stats_path=f"{config['inputdir']}/normalization_stats.npz",  # save stats to file so that they can be reused in following runs
         )
+        # Physical-bound clip constants. Built before the summary table so the
+        # bounds can be a column in it. See dataloader.build_bound_params.
+        self._bounds = build_bound_params(
+            self.train_dataloader.dataset,
+            self.num_prognostic,
+            self.device,
+            config["variables"],
+        )
         if ismain():
             elapsed = timeit.default_timer() - tr_start
             print(f"Creating dataloaders takes {elapsed:.3f}s.")
             if print_summary:
-                print("===========================================================")
-                print("Variable             Center        Scale        Nonzeromins")
-                print("===========================================================")
                 ds = self.train_dataloader.dataset
+                bar = "=" * 86
+                print(bar)
+                print("Variable             Center        Scale        Nonzeromin"
+                      "    Physical bounds")
+                print(bar)
                 for i, var in enumerate(config["in_variables"]):
                     print(
-                        "%-16.16s    %10.3e    %10.3e    %10.3e"
-                        % (var, ds.centers[i], ds.scales[i], ds.nonzeromins[i])
+                        "%-16.16s    %10.3e    %10.3e    %10.3e    %s"
+                        % (var, ds.centers[i], ds.scales[i], ds.nonzeromins[i],
+                           self._bounds.describe(i))
                     )
-                print("===========================================================")
+                print(bar)
         self.print_rate = max(
             1, len(self.train_dataloader) // 4
         )  # frequency of printing the details
@@ -611,18 +622,6 @@ class trainer:
                     f"warmup_epochs={self.bsp_warmup_epochs}",
                     flush=True,
                 )
-        # Precompute denoising thresholds for vectorized application
-        self._denoise_mask = None
-        ds = self.train_dataloader.dataset
-        if ds.nonzeromins is not None:
-            nzmins = ds.nonzeromins[:self.num_prognostic]
-            centers = ds.centers[:self.num_prognostic]
-            scales = ds.scales[:self.num_prognostic]
-            denoise_mask = nzmins > 0
-            if denoise_mask.any():
-                self._denoise_mask = denoise_mask.to(self.device).view(1, 1, -1, 1, 1)
-                self._denoise_threshold = (0.5 * (nzmins - centers) / scales).to(self.device).view(1, 1, -1, 1, 1)
-                self._denoise_fill = (-centers / scales).to(self.device).view(1, 1, -1, 1, 1)
         # save learning rates that need to scaled with effective batch size
         self.base_lr = self.config["parameters"]["base_lr"]
         self.warmup_lr = self.config["parameters"]["warmup_lr"]
@@ -1069,12 +1068,13 @@ class trainer:
                     if per_var_steps is not None:
                         _, per_var = self.criterion(output, target[:, j : j + 1, :self.num_prognostic])
                         per_var_steps.append(per_var)
-                    # Denoise before feeding back (matches inference pipeline)
-                    if self._denoise_mask is not None:
-                        output = torch.where(
-                            self._denoise_mask & (output < self._denoise_threshold),
-                            self._denoise_fill, output
-                        )
+                    # Clip before feeding back so training matches inference.
+                    # Gradient flows through every step here (the detach above
+                    # is off), so this zeros it on clipped cells -- accepted.
+                    # Not on the final step, where the loss is taken.
+                    output = self._bounds.apply(output)
+                    if self._masks_prognostic is not None:
+                        output = output * self._masks_prognostic
                     input = torch.cat(
                         (input[:, 1:], input[:, 0:1]), dim=1
                     )  # shift the input
@@ -1180,12 +1180,12 @@ class trainer:
                         output = output * self._masks_prognostic
                     loss_scalar, per_var = self.criterion(output, target[:, j : j + 1, :self.num_prognostic])
                     per_var_accum = per_var_accum + per_var
-                    # Denoise before computing metrics and feeding back
-                    if self._denoise_mask is not None:
-                        output = torch.where(
-                            self._denoise_mask & (output < self._denoise_threshold),
-                            self._denoise_fill, output
-                        )
+                    # Clip after the loss above but before the physical metrics
+                    # and feed-back: the loss stays comparable with training,
+                    # the metrics with inference. Re-mask after — see inference.py.
+                    output = self._bounds.apply(output)
+                    if self._masks_prognostic is not None:
+                        output = output * self._masks_prognostic
                     # Physical-scale MSE (denormalized) — prognostic variables only
                     output_phy = denorm(output[:, 0], prognostic_channels).unsqueeze(1)
                     target_phy = denorm(target[:, j, :self.num_prognostic], prognostic_channels).unsqueeze(1)

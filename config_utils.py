@@ -155,6 +155,12 @@ def normalize_variable_config(config):
     if persist:
         config["persist_forcing_variables"] = persist
 
+    # No derivation for physical_min / physical_max: consumers read them off
+    # config["variables"], already in canonical order. Keeping the bound on the
+    # variable dict rather than a positional list is what makes it survive
+    # reordering and role changes -- SWI is prognostic in the v2 lineage and
+    # forcing in the discharge-only ablation. Validated below.
+
     target_prognostic = [v for v in prognostic if v.get("target", True)]
     if "out_variables" not in config:
         config["out_variables"] = [v["name"] for v in target_prognostic]
@@ -194,6 +200,19 @@ def validate_variable_config(config):
                 raise ValueError(
                     f"Only forcing variables can set forcing_mode; got role {role!r} for {name!r}."
                 )
+
+        for key in ("physical_min", "physical_max"):
+            if key in var and var[key] is not None:
+                if isinstance(var[key], bool) or not isinstance(var[key], (int, float)):
+                    raise ValueError(
+                        f"Variable {name!r} has non-numeric {key}={var[key]!r}; "
+                        "expected a number, or null for unbounded."
+                    )
+        lo, hi = var.get("physical_min"), var.get("physical_max")
+        if lo is not None and hi is not None and lo > hi:
+            raise ValueError(
+                f"Variable {name!r} has physical_min ({lo}) > physical_max ({hi})."
+            )
 
         has_target = "target" in var
         has_output_metadata = "init_log_var" in var or "prior_weight" in var
@@ -245,4 +264,5 @@ def validate_variable_config(config):
             "If any prognostic target defines prior_weight, all prognostic targets must define it. Missing: "
             + ", ".join(missing)
         )
+
     return config

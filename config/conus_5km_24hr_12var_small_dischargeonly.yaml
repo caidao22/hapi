@@ -18,6 +18,8 @@ variables:
     target: true
     init_log_var: -4.24
     prior_weight: 1.0
+    physical_min: 0.0
+    physical_max: null
   # These three land-surface variables are prognostic in the 4-variable model
   # but demoted to forcing here. Operationally the discharge-only model has no
   # future source for them, so they are held at their last-observed value

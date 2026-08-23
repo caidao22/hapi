@@ -17,6 +17,8 @@ Throughout this module, ``...`` in shape annotations denotes one or more
 spatial dimensions, e.g. ``(H, W)`` for 2-D grids or ``(H, W, D)`` for 3-D.
 """
 
+import math
+
 import torch
 from torch.utils.data import DataLoader, Dataset
 from torch.utils.data.distributed import DistributedSampler
@@ -26,11 +28,24 @@ from distributed import ismain, all_reduce_list
 import os.path
 
 
+# Arrays every stats cache must carry. A file missing any of them is a cache
+# miss (the variable-name key alone cannot tell that this set changed).
+_STATS_KEYS = (
+    "means",
+    "stds",
+    "mins",
+    "maxs",
+    "nzmins",
+)
+
+
 def _stats_cache_matches(stats_path, variables):
     if stats_path is None or not os.path.exists(stats_path):
         return False
     with np.load(stats_path, allow_pickle=True) as stats:
         if "variables" not in stats.files:
+            return False
+        if any(k not in stats.files for k in _STATS_KEYS):
             return False
         cached_variables = list(stats["variables"])
     return cached_variables == list(variables)
@@ -43,6 +58,10 @@ def _require_valid_stats_cache(stats_path, expect_variables):
     the cached variables don't match. Inference must not silently recompute on
     the test slice — that produces normalization stats from out-of-distribution
     data and overwrites the training cache.
+
+    Must reject exactly what ``_stats_cache_matches`` rejects: anything this
+    accepts but that refuses falls through to the recompute branch, on the test
+    dataloader, and overwrites the training cache.
     """
     if not os.path.exists(stats_path):
         raise FileNotFoundError(
@@ -55,6 +74,12 @@ def _require_valid_stats_cache(stats_path, expect_variables):
             raise ValueError(
                 f"Stats cache {stats_path} has no 'variables' field; "
                 "delete it and re-run training to regenerate."
+            )
+        missing = [k for k in _STATS_KEYS if k not in cache.files]
+        if missing:
+            raise ValueError(
+                f"Stats cache {stats_path} is missing {missing}. Delete it and "
+                "re-run training to regenerate."
             )
         cached = list(cache["variables"])
     if cached != list(expect_variables):
@@ -226,6 +251,7 @@ def _attach_stats(
     for ds in datasets:
         ds.set_centers_scales(centers, scales)
         ds.set_nonzeromins(nzmins)
+        ds.set_extrema(mins, maxs)
 
 
 def _resolve_split_indices(dates, date_range, label):
@@ -426,25 +452,44 @@ def get_test_dataloader(
 def compute_dataloader_stats(
     dloader, num_channels, distributed=None, device=None, masks=None
 ):
+    # All extrema are in-mask. Masks are `~all(arr == 0, axis=0)`, so a
+    # whole-grid reduction would just be these clamped toward zero, reporting
+    # min 0 for variables that never reach it (2m_temperature 230.2, uparea
+    # 1.99e7). nzmins is in-mask for free -- the `== 0 -> inf` swap below drops
+    # the always-zero cells.
     means = torch.zeros(num_channels)
     mins = torch.full((num_channels,), torch.finfo(means.dtype).max)
     maxs = torch.full((num_channels,), torch.finfo(means.dtype).min)
-    nzmins = torch.full((num_channels,), torch.finfo(means.dtype).max)
+    # inf, not finfo.max: build_bound_params tests this with math.isfinite,
+    # and finfo.max is finite. Only affects freshly written caches.
+    nzmins = torch.full((num_channels,), torch.inf)
     if masks is not None:
         nzs = masks.sum((1, 2))
     flattened_mask = masks.view(masks.shape[0], -1) if masks is not None else None
+    mask_bool = flattened_mask.bool() if flattened_mask is not None else None
     with torch.no_grad():
         for batch_in, _, _ in dloader:  # batch_in: B T C H W
             img = batch_in[:, 0]  # B C H W
             img = img.view(img.shape[0], img.shape[1], -1)
+            # Reduced over all channels, not just prognostic ones: roles are
+            # config-scoped but the cache is keyed on variable names, so
+            # configs with different num_prognostic share one stats file.
             img_nz = torch.where(img == 0, torch.inf, img)
             if masks is None:
                 means = means + img.mean(2).sum(0)
             else:
                 means = means + torch.sum(img.sum(-1) / nzs, 0)
-            mins = torch.min(mins, img.amin(dim=(0, 2)))
-            maxs = torch.max(maxs, img.amax(dim=(0, 2)))
             nzmins = torch.min(nzmins, img_nz.amin(dim=(0, 2)))
+            if mask_bool is None:
+                mins = torch.min(mins, img.amin(dim=(0, 2)))
+                maxs = torch.max(maxs, img.amax(dim=(0, 2)))
+            else:
+                mins = torch.min(
+                    mins, torch.where(mask_bool, img, torch.inf).amin(dim=(0, 2))
+                )
+                maxs = torch.max(
+                    maxs, torch.where(mask_bool, img, -torch.inf).amax(dim=(0, 2))
+                )
     if distributed:
         means = torch.tensor(all_reduce_list(means, device=device))
         mins = torch.tensor(all_reduce_list(mins, device=device, op=dist.ReduceOp.MIN))
@@ -476,6 +521,208 @@ def compute_dataloader_stats(
             stds = torch.tensor(all_reduce_list(stds, device=device))
     stds = torch.sqrt(stds / len(dloader.dataset))
     return means, stds, mins, maxs, nzmins
+
+
+class PhysicalBounds:
+    """Clip constants for prognostic channels, in normalized space.
+
+    Tensors are ``(1, 1, C, 1, 1)``, broadcasting against ``(B, T, C, H, W)``.
+    An unbounded side has ``False`` in its mask, making that ``where`` inert.
+    """
+
+    def __init__(self, lo_mask, lo_threshold, lo_fill, hi_mask, hi_value,
+                 lows, highs, cutoff):
+        self.lo_mask = lo_mask
+        self.lo_threshold = lo_threshold
+        self.lo_fill = lo_fill
+        self.hi_mask = hi_mask
+        self.hi_value = hi_value
+        self.lows, self.highs, self.cutoff = lows, highs, cutoff
+
+    def describe(self, i):
+        """Physical bounds of channel ``i``, for the startup log."""
+        if i >= len(self.lows):
+            return ""
+        if self.lows[i] is None and self.highs[i] is None:
+            return ""
+        lo = "-inf" if self.lows[i] is None else f"{self.lows[i]:g}"
+        hi = "inf" if self.highs[i] is None else f"{self.highs[i]:g}"
+        return f"[{lo}, {hi}]"
+
+    def apply(self, output):
+        """Clip ``output`` (normalized space) to the declared bounds."""
+        output = torch.where(
+            self.lo_mask & (output < self.lo_threshold), self.lo_fill, output
+        )
+        return torch.where(
+            self.hi_mask & (output > self.hi_value), self.hi_value, output
+        )
+
+
+_SCAN_CHUNK_T = 64  # ~151 MB per block at 512x1152 float32
+
+
+def _scan_first_above(ds, i, lo):
+    """Smallest value strictly above ``lo`` in channel ``i``; ``inf`` if none.
+
+    Only for a positive floor the data sits on, where both `mins` and `nzmins`
+    are the floor. Needs no mask: padding is 0, so ``> lo`` drops it. Chunked
+    along T (~17 GB a channel) and never subsampled -- a subset can only
+    overestimate, raising the cutoff and snapping real data down.
+    """
+    arr = ds.data_array[i]
+    best = math.inf
+    for t0 in range(0, arr.shape[0], _SCAN_CHUNK_T):
+        block = np.asarray(arr[t0 : t0 + _SCAN_CHUNK_T])
+        above = block[block > lo]
+        if above.size:
+            best = min(best, float(above.min()))
+    return best
+
+
+def build_bound_params(ds, num_prognostic, device, variables):
+    """Normalized-space clip constants from each variable's declared bounds.
+
+    ``variables`` is the config's ordered list, so index ``i`` is channel ``i``;
+    each bound is optional and independent.
+
+    The floor *snaps* -- below the midpoint between ``physical_min`` and the
+    first value observed above it goes to ``physical_min``, because the targets
+    have real mass at the floor. The ceiling is a plain *clip*. Constants come
+    from ``ds.norm_func``, not ``(x - center) / scale``, which is wrong for
+    ``log1p``.
+    """
+    if ds.mins is None:
+        raise RuntimeError(
+            "build_bound_params called before normalization stats were attached."
+        )
+    if len(variables) < num_prognostic:
+        raise ValueError(
+            f"variables has {len(variables)} entries, need at least "
+            f"num_prognostic={num_prognostic}."
+        )
+    lows = [v.get("physical_min") for v in variables[:num_prognostic]]
+    highs = [v.get("physical_max") for v in variables[:num_prognostic]]
+    norms = ds.custom_norm or ["std"] * num_prognostic
+
+    for i, (lo, hi) in enumerate(zip(lows, highs)):
+        # log1p(<= -1) is -inf/nan, which would become lo_fill and nan the
+        # rollout via the feedback tensor.
+        if norms[i] == "log1p" and any(
+            b is not None and float(b) <= -1.0 for b in (lo, hi)
+        ):
+            raise ValueError(
+                f"Channel {i} ({variables[i]['name']}) uses norm 'log1p' but "
+                "declares a bound <= -1, where log1p is undefined."
+            )
+
+    _check_data_respects_bounds(ds, variables, lows, highs, num_prognostic)
+
+    # Midpoint between the floor and the first value above it. With a zero atom
+    # that is half the quantization step (discharge -> 0.00390625); without one
+    # it lands below anything real and never fires (2m_temperature -> 115.1 K).
+    #
+    # `_check_data_respects_bounds` rules out a floor below the data, so the
+    # data is either clear of the floor (`mins` answers) or exactly on it -- and
+    # then the sign decides, because 0 means padding fill, outside-the-mask, and
+    # the floor all at once:
+    #   == 0 -> `nzmins`;   > 0 -> scan;   < 0 -> refused (0 is ambiguous)
+    cutoff = []
+    for i, lo in enumerate(lows):
+        if lo is None:
+            cutoff.append(0.0)  # lane is masked off; value is never read
+            continue
+        lo = float(lo)
+        name = variables[i].get("name", f"channel {i}")
+        floor_min = float(ds.mins[i])
+        nzmin = float(ds.nonzeromins[i])
+        scanned = False
+        if floor_min > lo:
+            first_above = floor_min
+        elif lo < 0.0:
+            raise ValueError(
+                f"{name}: physical_min={lo} with the data sitting on it is "
+                "not supported. Padding is 0 and masks.npz means 'nonzero "
+                "somewhere', so under a negative floor a real zero cannot be "
+                "told from padding. Fixing it is a data job: repad with a "
+                "sentinel outside the physical range "
+                "(data/data_preprocess_512_1152.py), then rebuild masks.npz "
+                "(data/build_dataset_masks.py)."
+            )
+        elif lo > 0.0:
+            first_above = _scan_first_above(ds, i, lo)
+            scanned = True
+        elif math.isfinite(nzmin) and nzmin > lo:
+            first_above = nzmin
+        else:
+            # Channel is uniformly at the floor, or nzmin adds nothing above
+            # it. Degenerate to a pure clip: only values below `lo` move.
+            first_above = lo
+        # Nothing above the floor to snap onto -> pure clip.
+        threshold = 0.5 * (lo + first_above) if math.isfinite(first_above) else lo
+        if scanned and ismain():
+            # At inference this scanned the *test* slice, so it can disagree
+            # with what training used. Log it so that is visible.
+            found = f"{first_above:.6g}" if math.isfinite(first_above) else "none"
+            print(
+                f"[bounds] {name}: scanned for the first value above "
+                f"physical_min={lo:g} -> {found}, snap cutoff {threshold:.6g}"
+                + ("" if math.isfinite(first_above) else " (pure clip)")
+            )
+        cutoff.append(threshold)
+
+    def _norm(values):
+        # Fresh probe per call: _custom_normalize mutates in place.
+        probe = torch.zeros(1, num_prognostic, 1, 1, dtype=ds.centers.dtype)
+        probe[0, :, 0, 0] = torch.tensor(values, dtype=ds.centers.dtype)
+        return ds.norm_func(probe, slice(0, num_prognostic))[0, :, 0, 0]
+
+    def _physical(bs):
+        # Placeholder 0.0 where unbounded; the mask makes that lane inert.
+        return [0.0 if b is None else float(b) for b in bs]
+
+    def _v(x):
+        return x.to(device).view(1, 1, -1, 1, 1)
+
+    bounds = PhysicalBounds(
+        _v(torch.tensor([b is not None for b in lows])),
+        _v(_norm(cutoff)),
+        _v(_norm(_physical(lows))),
+        _v(torch.tensor([b is not None for b in highs])),
+        _v(_norm(_physical(highs))),
+        lows,
+        highs,
+        cutoff,
+    )
+    return bounds
+
+
+def _check_data_respects_bounds(ds, variables, lows, highs, num_prognostic):
+    """Raise if the in-mask data contradicts a declared bound.
+
+    No tolerance: either the bound is wrong and clipping destroys real values,
+    or the data is corrupt. Clamp float artifacts at preprocessing
+    (``PHYSICAL_BOUNDS`` in ``data/data_preprocess_512_1152.py``) instead.
+    """
+    problems = []
+    for i in range(num_prognostic):
+        name = variables[i].get("name", f"channel {i}")
+        obs_lo, obs_hi = float(ds.mins[i]), float(ds.maxs[i])
+        if lows[i] is not None and obs_lo < float(lows[i]):
+            problems.append(
+                f"  {name}: physical_min={lows[i]} but in-mask data reaches {obs_lo:.6g}"
+            )
+        if highs[i] is not None and obs_hi > float(highs[i]):
+            problems.append(
+                f"  {name}: physical_max={highs[i]} but in-mask data reaches {obs_hi:.6g}"
+            )
+    if problems:
+        raise ValueError(
+            "Declared physical bounds are contradicted by the data:\n"
+            + "\n".join(problems)
+            + "\nFix the declaration, or regenerate the data (see "
+            "PHYSICAL_BOUNDS in data/data_preprocess_512_1152.py)."
+        )
 
 
 class GriddedDataset(Dataset):
@@ -544,6 +791,12 @@ class GriddedDataset(Dataset):
         self._prognostic_channels = slice(0, num_prognostic)
         self._target_channels = slice(0, num_prognostic + num_forcing)
         self._static_normalized = None
+        # Populated by _attach_stats via the setters below. Declared here so
+        # the guarded reads in build_bound_params see None rather
+        # than raising AttributeError when stats were never attached.
+        self.nonzeromins = None
+        self.mins = None
+        self.maxs = None
 
     def __len__(self):
         return (
@@ -675,6 +928,11 @@ class GriddedDataset(Dataset):
 
     def set_nonzeromins(self, nzmins):
         self.nonzeromins = nzmins.to("cpu")
+
+    def set_extrema(self, mins, maxs):
+        """Per-channel physical extrema over in-mask cells."""
+        self.mins = mins.to("cpu")
+        self.maxs = maxs.to("cpu")
 
     def enable_normalization(self, normalize):
         self.normalize = normalize

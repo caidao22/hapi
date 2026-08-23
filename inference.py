@@ -84,7 +84,7 @@ def _load_glofas_forecasts(glofas_dir, lat, lon):
     return base_dates, forecasts
 
 # from swin_transformer_v2 import SwinTransformerV2
-from dataloader import get_test_dataloader
+from dataloader import get_test_dataloader, build_bound_params
 from input_data import load_input_data
 from models.swin_transformer_v2 import SwinTransformerV2
 from loss import build_loss
@@ -157,33 +157,30 @@ class inference(trainer):
         # startup; without the same record on the inference side there is no
         # way to tell after the fact which stats a set of predictions used, so
         # a rewritten stats cache changes results with nothing in the log.
+        # Physical-bound clip constants. Built before the table below so the
+        # bounds can be a column in it. See dataloader.build_bound_params.
+        self._bounds = build_bound_params(
+            self.test_dataloader.dataset,
+            self.num_prognostic,
+            self.device,
+            config["variables"],
+        )
         _ds = self.test_dataloader.dataset
-        print("===========================================================")
-        print("Variable             Center        Scale        Nonzeromins")
-        print("===========================================================")
+        print("======================================================================================")
+        print("Variable             Center        Scale        Nonzeromins   Physical bounds")
+        print("======================================================================================")
         for i, var in enumerate(config["in_variables"]):
+            bnd = self._bounds.describe(i)
             print(
-                "%-16.16s    %10.3e    %10.3e    %10.3e"
-                % (var, _ds.centers[i], _ds.scales[i], _ds.nonzeromins[i])
+                "%-16.16s    %10.3e    %10.3e    %10.3e   %s"
+                % (var, _ds.centers[i], _ds.scales[i], _ds.nonzeromins[i], bnd)
             )
-        print("===========================================================")
+        print("======================================================================================")
         print(f"stats source: {config['inputdir']}/normalization_stats.npz")
         self.criterion, self.loss_params = build_loss(config, self.device)
         # validation metric (weighted MSE) — prognostic variables only
         pw = config.get("prior_weights")
         self._val_weight = torch.tensor(pw, device=self.device) if pw else torch.ones(self.num_prognostic, device=self.device)
-        # Precompute denoising thresholds for vectorized application
-        self._denoise_mask = None
-        ds = self.test_dataloader.dataset
-        if ds.nonzeromins is not None:
-            nzmins = ds.nonzeromins[:self.num_prognostic]
-            centers = ds.centers[:self.num_prognostic]
-            scales = ds.scales[:self.num_prognostic]
-            denoise_mask = nzmins > 0
-            if denoise_mask.any():
-                self._denoise_mask = denoise_mask.to(self.device).view(1, 1, -1, 1, 1)
-                self._denoise_threshold = (0.5 * (nzmins - centers) / scales).to(self.device).view(1, 1, -1, 1, 1)
-                self._denoise_fill = (-centers / scales).to(self.device).view(1, 1, -1, 1, 1)
         # Optional precipitation-perturbation sensitivity study. Emulates imperfect
         # NWP forcing at leads >= 2 by perturbing the precipitation field injected at
         # each fed-back rollout step; the lead-1 forcing (already in the input window)
@@ -648,12 +645,15 @@ class inference(trainer):
                     output = self.model(input)  # (B, 1, C, H, W)
                     if self.masks is not None:
                         output = output * self.masks[: self.num_prognostic]
-                    if self._denoise_mask is not None:
-                        output = torch.where(
-                            self._denoise_mask & (output < self._denoise_threshold),
-                            self._denoise_fill,
-                            output,
-                        )
+                    # One `output` serves both the saved fields and the rollout
+                    # feedback, so the two agree. Re-mask after: clipping runs
+                    # over the whole grid, and a nonzero lo_fill (any
+                    # `std`-normed prognostic) would overwrite the out-of-domain
+                    # padding. Every prognostic today maps 0 -> 0, so this is
+                    # insurance, not a fix.
+                    output = self._bounds.apply(output)
+                    if self.masks is not None:
+                        output = output * self.masks[: self.num_prognostic]
 
                     pred_norm = output[:, 0, d_idx : d_idx + 1]   # (B, 1, H, W)
                     tgt_norm = target[:, j, d_idx : d_idx + 1]    # (B, 1, H, W)
