@@ -122,6 +122,41 @@ DEFAULT_STREAMFLOW_VARIABLES = [
     "soil_wetness_index",
 ]
 
+# Physical bounds for the stored array, by variable. None = unbounded.
+# Must agree with physical_min/physical_max in the YAML variable config,
+# which drives rollout clipping.
+#
+# SWI is bounded [0, 1] by construction. Its ~1e-8 negative floor in the GRIB
+# is float32 cancellation in the producer, not a real sub-wilting-point state.
+PHYSICAL_BOUNDS = {
+    "soil_wetness_index": (0.0, 1.0),
+}
+
+
+def apply_physical_bounds(varname, data):
+    """Clamp ``data`` to ``varname``'s declared bounds, in place.
+
+    Reports rather than clamping silently: firing widely means the bound is
+    wrong or the source changed. ``out=data`` avoids copying a ~17 GB array.
+    """
+    lo, hi = PHYSICAL_BOUNDS.get(varname, (None, None))
+    if lo is None and hi is None:
+        return data
+    n_lo = int((data < lo).sum()) if lo is not None else 0
+    n_hi = int((data > hi).sum()) if hi is not None else 0
+    if n_lo or n_hi:
+        worst_lo = float(data.min()) if n_lo else float("nan")
+        worst_hi = float(data.max()) if n_hi else float("nan")
+        print(
+            f"[{varname}] clamping to [{lo}, {hi}]: "
+            f"{n_lo} below (min={worst_lo:.6g}), "
+            f"{n_hi} above (max={worst_hi:.6g})",
+            flush=True,
+        )
+    else:
+        print(f"[{varname}] already within [{lo}, {hi}]; no clamp applied", flush=True)
+    return np.clip(data, lo, hi, out=data)
+
 folder_path = f"/lcrc/project/generative_hydrology/hongzh/{args.output_dir}/"
 if not os.path.exists(folder_path):
     os.makedirs(folder_path)
@@ -263,7 +298,8 @@ def process_era5_variable(varname):
                     )  # flatten time and (possible) step dimensions
                     # Clip numerical noise only. Physically signed fields (ERA5-Land
                     # evaporation is negative by convention) are orders of magnitude
-                    # more negative than the ~1e-8 residue regridding leaves behind.
+                    # more negative than the roundoff decumulation leaves behind
+                    # (regridding cannot: its output is a convex combination).
                     worst = np.nanmin(data3d)
                     if worst < 0:
                         if worst < -1e-4 * np.nanmax(np.abs(data3d)):
@@ -281,6 +317,8 @@ def process_era5_variable(varname):
     dshape = data_list[-1].shape
     data_all = np.concatenate(data_list).reshape(-1, dshape[-2], dshape[-1])
     del data_list
+    # Already float32 per year (see the cast above).
+    data_all = apply_physical_bounds(varname, data_all)
     np.save(
         f"{folder_path}/{varname}_{n}hr_{date_range_label}.npy",
         data_all,
@@ -387,9 +425,14 @@ def process_streamflow_variable(varname):
         ds1.close()
     dshape = data_list[-1].shape
     data_all = np.concatenate(data_list).reshape(-1, dshape[-2], dshape[-1])
+    del data_list
+    # Cast before clamping so the invariant holds for the stored dtype.
+    # asarray, not astype: no copy if the GRIB already decoded to float32.
+    data_all = np.asarray(data_all, dtype=np.float32)
+    data_all = apply_physical_bounds(varname, data_all)
     np.save(
         f"{folder_path}/{varname}_{n}hr_{date_range_label}.npy",
-        data_all.astype(np.float32),
+        data_all,
     )
     print(f"[{varname}] done, shape={data_all.shape}", flush=True)
 
