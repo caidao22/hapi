@@ -2,10 +2,11 @@ base: conus_5km_24hr_12var_small_v2.yaml
 batch_size: 4
 steps: 3
 # Optional: omit group to default to the final path component of outdir.
-# outdir: ./conus_5km_24hr_dt1_lcrc_gated_ft_mar04_small
-outdir: ./conus_5km_24hr_dt1_lcrc_gated_ft_may31_small
-# pretraindir: ./conus_5km_24hr_dt1_lcrc_gated_mar04_small # hotstart from the same folder
-pretraindir: ./conus_5km_24hr_dt1_lcrc_gated_apr12_small_v2
+#  lcrc
+outdir: ./conus_5km_24hr_dt1_lcrc_gated_ft_aug06_small
+# outdir: ./conus_5km_24hr_dt1_lcrc_gated_ft_may31_small
+pretraindir: ./conus_5km_24hr_dt1_lcrc_gated_aug05_small_v2
+# pretraindir: ./conus_5km_24hr_dt1_lcrc_gated_apr12_small_v2
 fine_tune: true
 
 parameters:

@@ -67,7 +67,7 @@ splits:
   train_range: ['2005-01-01', '2022-12-31']
   val_range:   ['2023-01-01', '2023-12-31']
   test_range:  ['2024-01-01', '2024-11-01']
-outdir: conus_5km_24hr_dt1_lcrc_gated_jun01_small_dischargeonly
+outdir: conus_5km_24hr_dt1_lcrc_gated_do_aug11_small
 # Fresh training, not warm-started from the multi-variable checkpoint;
 # the ablation must be trained from random init for a fair comparison.
 hot_start: true
