@@ -711,6 +711,19 @@ class trainer:
                 f"Unkown model: {self.config['parameters']['model']}"
             )
 
+        # Module.compile(), not torch.compile(model): the latter prefixes every
+        # state_dict key with `_orig_mod.` and breaks hot_start. Before the DDP
+        # wrap so DDPOptimizer sees the frame. 1.66x on 8x A100-40GB.
+        if self.config["parameters"].get("torch_compile", True):
+            compile_mode = self.config["parameters"].get("torch_compile_mode", "default")
+            # HAPI_OPTIMIZE_DDP=0 disables DDPOptimizer; the launcher sets it for
+            # multi-node, where its graph split breaks inductor's partitioner.
+            if os.environ.get("HAPI_OPTIMIZE_DDP") == "0":
+                torch._dynamo.config.optimize_ddp = False
+            if ismain():
+                print(f"[compile] torch.compile enabled (mode={compile_mode})", flush=True)
+            model.compile(mode=compile_mode)
+
         if self.conn.isdistributed:
             model = torch.nn.parallel.DistributedDataParallel(
                 model,
@@ -1290,6 +1303,18 @@ if __name__ == "__main__":
     parser.add_argument("--mem_prof", action="store_true", help="memory profiling mode")
     parser.add_argument("--gpu_prof", action="store_true", help="track per-epoch GPU compute time")
     args = parser.parse_args()
+
+    # Environment banner -- every benchmark log should say which toolchain and
+    # which silicon produced its timings. Backfill hands out mixed A100 40GB /
+    # 80GB nodes, so the GPU name is not a constant across jobs.
+    if os.environ.get("RANK", "0") == "0":
+        _gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
+        print(
+            f"[env] torch={torch.__version__} cuda={torch.version.cuda} "
+            f"cudnn={torch.backends.cudnn.version()} gpu={_gpu} "
+            f"world_size={os.environ.get('WORLD_SIZE', '1')}",
+            flush=True,
+        )
 
     config = load_yaml_config(args.yaml_config)
     config = normalize_variable_config(config)

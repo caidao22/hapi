@@ -85,9 +85,15 @@ export NUM_TRAINERS=8 #number of GPUs on each node
 NNODES=$(wc -w <<< "$ALL_NODES")
 if [[ $NNODES == 1 ]]; then
     TORCHRUN_OPT="--standalone"
+    HAPI_OPTIMIZE_DDP=1
 else
     TORCHRUN_OPT="--rdzv-id=$PBS_JOBID --rdzv-backend=c10d --rdzv-endpoint=$MASTER_NODE"
+    # Across nodes DDPOptimizer's bucket-aligned graph split feeds inductor's
+    # min-cut partitioner a subgraph it rejects ("Node ... was invalid, but is
+    # output"). Within a node the split is valid, so only disable it here.
+    HAPI_OPTIMIZE_DDP=0
 fi
+export HAPI_OPTIMIZE_DDP
 
 CMD="torchrun --nnodes=$NNODES --nproc_per_node=$NUM_TRAINERS $TORCHRUN_OPT ./train.py --yaml_config $CONFIG"
 echo $CMD
@@ -104,7 +110,7 @@ for NODE in $ALL_NODES; do
 	 # node-to-node. `env -u LD_LIBRARY_PATH` stops the conda libssl from
 	 # breaking /usr/bin/ssh (OpenSSL version mismatch). This restores the
 	 # pre-2026-06-09 launch path (before `conda install openssh`).
-	 env -u LD_LIBRARY_PATH /usr/bin/ssh $NODE "export OMP_NUM_THREADS=1; echo $PWD; cd $PWD; $CMD" &
+	 env -u LD_LIBRARY_PATH /usr/bin/ssh $NODE "export OMP_NUM_THREADS=1 HAPI_OPTIMIZE_DDP=$HAPI_OPTIMIZE_DDP; echo $PWD; cd $PWD; $CMD" &
     fi
 done
 

@@ -103,6 +103,7 @@ Role-aware patch embedding keeps prognostic / forcing / static branches separate
 - Two optimizer param groups: model params (with LR schedule) and uncertainty log-vars (fixed LR). When `fine_tune: true`, uncertainty log-vars are frozen (`requires_grad=False`) so the model is forced to reduce multi-step rollout error rather than re-weighting losses to absorb it
 - Learning rates scaled by `sqrt(batch_size * world_size)` (square-root scaling for AdamW)
 - Checkpoints saved atomically (write .tmp then rename) to prevent corruption
+- `torch_compile` (on by default) compiles in `get_model()`, so `inference` compiles too. Any launcher must export `HAPI_OPTIMIZE_DDP=0` for multi-node, or DDPOptimizer's graph split crashes inductor's partitioner. Requires torch 2.10 — 2.13 fails with `query: last dimension must be contiguous`
 
 ### Data Loading (dataloader.py)
 - Two builders, separate concerns: `get_train_val_dataloaders(...)` returns `(train_dl, val_dl)`; `get_test_dataloader(...)` returns a single loader. Train/val/test ranges come from `splits:` in the YAML — see config_utils.parse_splits.
