@@ -22,6 +22,7 @@
 make_job_tag() {
     case "$1" in
         small) echo "sf-sm" ;;
+        small_v2) echo "sf-sm-v2" ;;
         medium) echo "sf-md" ;;
         large) echo "sf-lg" ;;
         tiny) echo "sf-tn" ;;
@@ -30,6 +31,7 @@ make_job_tag() {
         small_roleaware) echo "sf-sm-ra" ;;
         small_multistepfinetune) echo "sf-sm-ft" ;;
         small_roleaware_multistepfinetune) echo "sf-sm-raft" ;;
+        small_fixedweightloss) echo "sf-sm-fw" ;;
         *)
             local sanitized
             local hash
@@ -96,7 +98,13 @@ for NODE in $ALL_NODES; do
 	 eval $CMD &
     else
 	 echo "Launching on remote node"
-	 ssh $NODE "export OMP_NUM_THREADS=1; echo $PWD; cd $PWD; $CMD" &
+	 # Use the SYSTEM ssh, not the flood conda env's ssh. Conda's ssh reads its
+	 # own config (HostbasedAuthentication no) and ships a non-setuid
+	 # ssh-keysign, so it cannot do the hostbased auth LCRC uses for
+	 # node-to-node. `env -u LD_LIBRARY_PATH` stops the conda libssl from
+	 # breaking /usr/bin/ssh (OpenSSL version mismatch). This restores the
+	 # pre-2026-06-09 launch path (before `conda install openssh`).
+	 env -u LD_LIBRARY_PATH /usr/bin/ssh $NODE "export OMP_NUM_THREADS=1; echo $PWD; cd $PWD; $CMD" &
     fi
 done
 
