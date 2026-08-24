@@ -51,8 +51,8 @@ infer.evaluate()  # writes evaluation_metrics.csv + daily_prognostics.nc to outd
 alongside the persistence and GloFAS discharge baselines. Where the GloFAS
 return-level files are missing it skips flood-detection metrics and still
 writes continuous metrics and fields. The former `predict()` was removed: it
-wrote the same fields in *normalized* space (discharge as `log1p`, max ~9.4
-rather than ~12,432 m³/s) with no attribute recording the transform, so any
+wrote the same fields in *normalized* space (discharge as `log1p`, max ~11.3
+rather than ~82,158 m³/s) with no attribute recording the transform, so any
 metric derived from its NetCDF was silently incomparable with the tables.
 
 ## Architecture Overview
@@ -114,29 +114,31 @@ Role-aware patch embedding keeps prognostic / forcing / static branches separate
 Per-variable transform specified by `custom_norm` list in config:
 - `std`: `(x - mean) / std`
 - `minmax`: `(x - min) / (max - min)`
-- `log1p`: `log(1 + x)` then standardize
+- `log1p`: `log(1 + x)`
 - `na`: no transform
 
 Statistics cached to `{inputdir}/normalization_stats.npz`.
 
 Mask and normalization-stat caches are keyed by variable names only. If variables are added, removed, or reordered, caches are recomputed. This is intentionally coarse-grained but correct for the current per-variable cache semantics.
 
-**Current normalization choices and data characteristics** (5km CONUS, 2005-2024):
+**Current normalization choices.** `normalization_stats.npz` is the source of
+truth for moments and extrema; this table records the choice per variable, and
+a reason only where it is not obvious.
 
-| # | Variable | Norm | Zero% | Skew | Max/Med | Notes |
-|---|----------|------|-------|------|---------|-------|
-| 0 | river_discharge | log1p | 48% | 35.6 | 153k x | Good — extreme skew, 5 orders of magnitude |
-| 1 | runoff_water_equivalent | std | 47% | 9.5 | 437x | Could benefit from log1p (heavy skew) |
-| 2 | snow_depth_water_equivalent | std | 63% | 56.8 | 580x | Could benefit from log1p (extreme skew) |
-| 3 | soil_wetness_index | na | 19% | -0.2 | 1.9x | Good — bounded [0,1], symmetric |
-| 4 | runoff | std | 23% | 12.3 | 720x | Could benefit from log1p (heavy skew) |
-| 5 | total_precipitation | std | 27% | 6.0 | 1.4k x | Could benefit from log1p (heavy skew) |
-| 6 | total_evaporation | std | 96% | 5.2 | 93x | Acceptable — 96% zeros make log1p impractical |
-| 7 | volumetric_soil_water | minmax | 20% | -0.1 | 2.5x | Good — bounded fraction, symmetric |
-| 8 | solar_radiation | std | 20% | 0.3 | 2.6x | Good — nearly symmetric |
-| 9 | 2m_temperature | std | 20% | -0.3 | 1.1x | Good — nearly Gaussian |
-| 10 | dem | std | 23% | — | 8.5x | Preprocessing clamps -999999 fill to 0; real terrain std ~668 |
-| 11 | uparea | log1p | 25% | 26.7 | 56k x | Good — 5 orders of magnitude |
+| # | Variable | Norm | Note |
+|---|----------|------|------|
+| 0 | river_discharge | log1p | |
+| 1 | runoff_water_equivalent | log1p | |
+| 2 | snow_depth_water_equivalent | log1p | |
+| 3 | soil_wetness_index | na | Dimensionless and bounded [0,1] by construction, and clamped to it at preprocessing |
+| 4 | runoff | log1p | |
+| 5 | total_precipitation | log1p | |
+| 6 | total_evaporation | std | Negative-valued, so log1p is undefined |
+| 7 | volumetric_soil_water | minmax | Bounded fraction |
+| 8 | solar_radiation | std | |
+| 9 | 2m_temperature | std | |
+| 10 | dem | std | Preprocessing clamps the -999999 fill to 0; real negatives (to -84 m) are kept |
+| 11 | uparea | log1p | |
 
 ### Loss (loss.py)
 `build_loss()` returns `(criterion, log_vars)`. Criterion signature: `(output, target) -> (scalar, per_var_detached)`.
