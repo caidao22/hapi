@@ -6,12 +6,12 @@
 #   bash run_backfill_sweep.sh &               # create a new sweep
 
 USERNAME="hongzhang"
-JOB_SCRIPT="scripts/run_lcrc_sweep.sh"
-JOB_NAME="hapi-swe"
+JOB_SCRIPT="scripts/run_lcrc_sweep_history.sh"
+JOB_NAME="hapi-hist"
 
 SWEEP_ID="${1:-}"
 if [ -z "$SWEEP_ID" ]; then
-    SWEEP_ID=$(python train_sweep.py --create_sweep 2>&1 | grep "SWEEP_ID=" | cut -d= -f2)
+    SWEEP_ID=$(python train_sweep_history.py --create_sweep 2>&1 | grep "SWEEP_ID=" | cut -d= -f2)
     echo "$(date): Created new sweep: $SWEEP_ID"
 fi
 
