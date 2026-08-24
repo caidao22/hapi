@@ -128,7 +128,7 @@ Mask and normalization-stat caches are keyed by variable names only. If variable
 | 0 | river_discharge | log1p | 48% | 35.6 | 153k x | Good — extreme skew, 5 orders of magnitude |
 | 1 | runoff_water_equivalent | std | 47% | 9.5 | 437x | Could benefit from log1p (heavy skew) |
 | 2 | snow_depth_water_equivalent | std | 63% | 56.8 | 580x | Could benefit from log1p (extreme skew) |
-| 3 | soil_wetness_index | minmax | 19% | -0.2 | 1.9x | Good — bounded [0,1], symmetric |
+| 3 | soil_wetness_index | na | 19% | -0.2 | 1.9x | Good — bounded [0,1], symmetric |
 | 4 | runoff | std | 23% | 12.3 | 720x | Could benefit from log1p (heavy skew) |
 | 5 | total_precipitation | std | 27% | 6.0 | 1.4k x | Could benefit from log1p (heavy skew) |
 | 6 | total_evaporation | std | 96% | 5.2 | 93x | Acceptable — 96% zeros make log1p impractical |
@@ -254,7 +254,7 @@ Model params nested under `parameters`: `model`, `patch_size`, `embed_dim`, `win
   ```yaml
   - name: soil_wetness_index
     role: prognostic
-    norm: minmax
+    norm: na
     physical_min: 0.0
     physical_max: 1.0
   ```

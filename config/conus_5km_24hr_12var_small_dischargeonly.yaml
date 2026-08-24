@@ -35,7 +35,7 @@ variables:
     forcing_mode: persistence
   - name: soil_wetness_index
     role: forcing
-    norm: minmax
+    norm: na
     forcing_mode: persistence
   - name: runoff
     role: forcing

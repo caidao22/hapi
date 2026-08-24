@@ -31,7 +31,7 @@ variables:
     physical_max: null
   - name: soil_wetness_index
     role: prognostic
-    norm: minmax
+    norm: na
     target: true
     init_log_var: -4.48
     prior_weight: 1.0
