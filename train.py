@@ -711,26 +711,9 @@ class trainer:
                 f"Unkown model: {self.config['parameters']['model']}"
             )
 
-        # Module.compile(), not torch.compile(model): the latter prefixes every
-        # state_dict key with `_orig_mod.` and breaks hot_start. Before the DDP
-        # wrap so DDPOptimizer sees the frame. 1.66x on 8x A100-40GB.
-        if self.config["parameters"].get("torch_compile", True):
-            compile_mode = self.config["parameters"].get("torch_compile_mode", "default")
-            # HAPI_OPTIMIZE_DDP=0 disables DDPOptimizer; the launcher sets it for
-            # multi-node, where its graph split breaks inductor's partitioner.
-            if os.environ.get("HAPI_OPTIMIZE_DDP") == "0":
-                torch._dynamo.config.optimize_ddp = False
-            if ismain():
-                print(f"[compile] torch.compile enabled (mode={compile_mode})", flush=True)
-            model.compile(mode=compile_mode)
-
-        if self.conn.isdistributed:
-            model = torch.nn.parallel.DistributedDataParallel(
-                model,
-                device_ids=[self.conn.gpu],
-                output_device=self.conn.gpu,
-                static_graph=True,
-            )
+        # Summarize before compiling: torchinfo's hooks guard on id(module)
+        # (layer_info.py:37), so tracing them forces a recompile per submodule
+        # and exhausts the recompile limit before training even starts.
         if print_summary and ismain():
             from torchinfo import summary
 
@@ -749,6 +732,31 @@ class trainer:
             elapsed = timeit.default_timer() - tr_start
             torch.cuda.empty_cache()
             print(f"Printing model summary takes {elapsed:.3f}s")
+
+        # Module.compile(), not torch.compile(model): the latter prefixes every
+        # state_dict key with `_orig_mod.` and breaks hot_start. Before the DDP
+        # wrap so DDPOptimizer sees the frame. 1.66x on 8x A100-40GB.
+        if self.config["parameters"].get("torch_compile", True):
+            compile_mode = self.config["parameters"].get("torch_compile_mode", "default")
+            # HAPI_OPTIMIZE_DDP=0 disables DDPOptimizer; the launcher sets it for
+            # multi-node, where its graph split breaks inductor's partitioner.
+            if os.environ.get("HAPI_OPTIMIZE_DDP") == "0":
+                torch._dynamo.config.optimize_ddp = False
+            # Every (stage resolution, shifted-or-not) pair is a distinct graph,
+            # so the default 8 is exhausted and dynamo silently falls back to
+            # eager for the rest.
+            torch._dynamo.config.recompile_limit = 64
+            if ismain():
+                print(f"[compile] torch.compile enabled (mode={compile_mode})", flush=True)
+            model.compile(mode=compile_mode)
+
+        if self.conn.isdistributed:
+            model = torch.nn.parallel.DistributedDataParallel(
+                model,
+                device_ids=[self.conn.gpu],
+                output_device=self.conn.gpu,
+                static_graph=True,
+            )
         return model
 
     def train(self):
