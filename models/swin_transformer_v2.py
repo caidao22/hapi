@@ -698,13 +698,16 @@ class BasicLayer(nn.Module):
             self.downsample = None
 
     def forward(self, x):
+        # `and self.training`: under no_grad there is nothing to recompute, so
+        # checkpointing is pure overhead -- and it makes torch.compile warn
+        # about recomputable ops in a graph with no backward region.
         for blk in self.blocks:
-            if self.use_checkpoint:
+            if self.use_checkpoint and self.training:
                 x = checkpoint.checkpoint(blk, x, use_reentrant=False)
             else:
                 x = blk(x)
         if self.downsample is not None:
-            if self.use_checkpoint:
+            if self.use_checkpoint and self.training:
                 x = checkpoint.checkpoint(self.downsample, x, use_reentrant=False)
             else:
                 x = self.downsample(x)
@@ -816,12 +819,12 @@ class BasicLayer_up(nn.Module):
 
     def forward(self, x):
         if self.upsample is not None:
-            if self.use_checkpoint:
+            if self.use_checkpoint and self.training:
                 x = checkpoint.checkpoint(self.upsample, x, use_reentrant=False)
             else:
                 x = self.upsample(x)
         for blk in self.blocks:
-            if self.use_checkpoint:
+            if self.use_checkpoint and self.training:
                 x = checkpoint.checkpoint(blk, x, use_reentrant=False)
             else:
                 x = blk(x)
