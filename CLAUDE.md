@@ -104,6 +104,7 @@ Role-aware patch embedding keeps prognostic / forcing / static branches separate
 - Learning rates scaled by `sqrt(batch_size * world_size)` (square-root scaling for AdamW)
 - Checkpoints saved atomically (write .tmp then rename) to prevent corruption
 - `torch_compile` (on by default) compiles in `get_model()`, so `inference` compiles too. Any launcher must export `HAPI_OPTIMIZE_DDP=0` for multi-node, or DDPOptimizer's graph split crashes inductor's partitioner. Requires torch 2.10 — 2.13 fails with `query: last dimension must be contiguous`
+- **`broadcast_buffers=False` on the DDP wrap is what lets `steps > 1` compile.** DDP's default re-broadcasts every buffer in place on *every* forward, so a `k`-step rollout bumps a buffer's version counter `k` times while the compiled graph holds it saved, and AOTAutograd rejects the backward with `[192] is at version 4; expected version 3` (`[192]` is `attn.k_bias`). Eager never saves `k_bias` and single-step bumps once, so only compiled multi-step breaks (bisected in job 54068; `static_graph` and `optimize_ddp` move nothing). Safe because nothing here needs syncing — no BatchNorm, every buffer a rank-identical constant — and `get_model` raises if a BatchNorm ever appears
 
 ### Data Loading (dataloader.py)
 - Two builders, separate concerns: `get_train_val_dataloaders(...)` returns `(train_dl, val_dl)`; `get_test_dataloader(...)` returns a single loader. Train/val/test ranges come from `splits:` in the YAML — see config_utils.parse_splits.

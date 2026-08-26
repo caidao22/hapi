@@ -751,11 +751,27 @@ class trainer:
             model.compile(mode=compile_mode)
 
         if self.conn.isdistributed:
+            # broadcast_buffers=False: DDP's default re-broadcasts every buffer
+            # in place on *every* forward, so a steps>1 rollout bumps a buffer's
+            # version counter once per step while the compiled graph holds it
+            # saved, and AOTAutograd rejects the backward ("[192] is at version
+            # 4; expected version 3" -- [192] is attn.k_bias).  Safe here: no
+            # BatchNorm, every buffer a rank-identical constant.  Guard that.
+            _bn = [n for n, mod in model.named_modules()
+                   if isinstance(mod, torch.nn.modules.batchnorm._BatchNorm)]
+            if _bn:
+                raise RuntimeError(
+                    "broadcast_buffers=False needs every buffer to be a "
+                    f"rank-identical constant, but found BatchNorm: {_bn[:3]}. "
+                    "Use SyncBatchNorm, or restore broadcast_buffers=True and "
+                    "set torch_compile: false wherever steps > 1."
+                )
             model = torch.nn.parallel.DistributedDataParallel(
                 model,
                 device_ids=[self.conn.gpu],
                 output_device=self.conn.gpu,
                 static_graph=True,
+                broadcast_buffers=False,
             )
         return model
 
