@@ -3,16 +3,15 @@
 import torch
 import torch.nn as nn
 import torch.optim as optim
-import time
 import timeit
 import numpy as np
-import shutil
 import argparse
 import math
 import os
 import random
 import wandb
 
+import checkpointing as ckpt
 from lr_scheduler import build_scheduler
 from dataloader import get_train_val_dataloaders, build_bound_params
 from input_data import load_input_data
@@ -30,7 +29,6 @@ from distributed import (
     DistributedSetup,
     ismain,
     barrier,
-    reduce_scalar,
 )
 
 from torch.nn.modules.utils import consume_prefix_in_state_dict_if_present
@@ -846,7 +844,11 @@ class trainer:
         )
         # prioritize hot start over loading pretrained model
         if self.config["hot_start"]:
-            self.restore_checkpoint(load_best=False, filepath=self.config["outdir"])
+            self.restore_checkpoint(
+                load_best=False,
+                filepath=self.config["outdir"],
+                honor_resume_from=True,
+            )
         elif self.config["fine_tune"]:
             self.restore_checkpoint(
                 load_best=False, filepath=self.config["pretraindir"], modelonly=True
@@ -867,73 +869,85 @@ class trainer:
             tr_time, tr_logs = self.train_one_epoch(epoch)
             if not self.config["no_validation"]:
                 val_time, val_logs = self.validate_one_epoch(epoch)
-            if self.config["wandblogger"]:
+            if self.config["wandblogger"] and ismain():
                 if not self.config["no_validation"]:
                     wandb.log(
-                        {
-                            "train_loss": tr_logs["loss"],
-                            "val_loss": val_logs["val_loss"],
-                            "val_discharge_rmse": val_logs["val_discharge_rmse"],
-                        },
-                        step=epoch,
+                        dict(val_logs, train_loss=tr_logs["loss"]), step=epoch
                     )
                 else:
                     wandb.log({"train_loss": tr_logs["loss"]}, step=epoch)
-            if self.conn.isdistributed and not self.config["no_validation"]:
-                val_logs["val_loss"] = reduce_scalar(
-                    val_logs["val_loss"], self.device, op=dist.ReduceOp.AVG
-                )  # reduce to rank 0 by default
-                val_logs["val_discharge_rmse"] = reduce_scalar(
-                    val_logs["val_discharge_rmse"], self.device, op=dist.ReduceOp.AVG
-                )
             if ismain() and not self.config["no_validation"]:
-                if val_logs["val_discharge_rmse"] < self.best_val_metric:
-                    self.best_val_metric = val_logs["val_discharge_rmse"]
+                # Lower is better; val_loss runs negative.
+                select_metric = self.config.get("select_metric", "val_loss")
+                metric_value = val_logs[select_metric]
+                if metric_value < self.best_val_metric:
+                    self.best_val_metric = metric_value
                     is_best = True
                 else:
                     is_best = False
+                print(
+                    "   select %s: %.4g  │  best so far: %.4g%s"
+                    % (
+                        select_metric,
+                        metric_value,
+                        self.best_val_metric,
+                        "  (new best)" if is_best else "",
+                    )
+                )
                 state = {
                     "epoch": epoch + 1,
-                    "best_val_metric": val_logs["val_discharge_rmse"],
+                    # Both files are resumable, so both carry the running best
+                    # (best_val_metric) as well as this epoch's score.
+                    "select_metric": select_metric,
+                    "val_metric": metric_value,
+                    "val_metrics": dict(val_logs),
+                    "best_val_metric": self.best_val_metric,
                     "model_state": self.model.state_dict(),
                     "optimizer_state": self.optimizer.state_dict(),
                     "loss_params": self.loss_params.detach().cpu() if self.loss_params is not None else None,
                 }
                 state.update(_schema_metadata(self.config))
+                def _fmt(key):
+                    return "%.6g" % val_logs[key] if key in val_logs else ""
+
+                row = {
+                    "job": os.environ.get("PBS_JOBID", "").split(".")[0],
+                    "epoch": epoch + 1,
+                    "train_loss": "%.6g" % tr_logs["loss"],
+                    "val_loss": _fmt("val_loss"),
+                    "val_discharge_rmse": _fmt("val_discharge_rmse"),
+                }
+                for k in range(1, self.config["steps"] + 1):
+                    row["val_discharge_rmse_step%d" % k] = _fmt(
+                        "val_discharge_rmse_step%d" % k
+                    )
+                row.update(
+                    {
+                        "val_discharge_rmse_worst": _fmt("val_discharge_rmse_worst"),
+                        "best_so_far": "%.6g" % self.best_val_metric,
+                        "is_best": int(is_best),
+                        "lr": "%.6g" % self.optimizer.param_groups[0]["lr"],
+                    }
+                )
+                self.append_metrics_row(row, filepath=self.config["checkpoint_path"])
                 if self.config.get("save_checkpoint", True):
                     self.save_checkpoint(
                         state, is_best, filepath=self.config["checkpoint_path"]
                     )
             barrier()
-        if self.config["wandblogger"]:
+        if self.config["wandblogger"] and ismain():
             wandb.finish()
 
     def save_checkpoint(self, state, is_best, filepath=".", filename="checkpoint"):
-        modelfile = filepath + "/" + filename + ".pth.tar"
-        # Write to a temp file then atomically rename, so a kill mid-save
-        # cannot corrupt the existing checkpoint.
-        tmpfile = modelfile + ".tmp"
-        torch.save(state, tmpfile)
-        for attempt in range(5):
-            try:
-                os.rename(tmpfile, modelfile)
-                break
-            except OSError:
-                if attempt < 4:
-                    time.sleep(1)
-                else:
-                    raise
-        if is_best:
-            shutil.copy(modelfile, filepath + "/model_best.pth.tar")
+        ckpt.save_checkpoint(
+            filepath, state, is_best, save_last=self.config.get("save_last", 2)
+        )
+
+    def append_metrics_row(self, row, filepath="."):
+        ckpt.append_metrics_row(filepath, row)
 
     def checkpoint_exists(self, load_best, filepath=".", filename="checkpoint"):
-        modelfile = filepath + (
-            "/model_best.pth.tar" if load_best else "/" + filename + ".pth.tar"
-        )
-        if not os.path.exists(modelfile):
-            return False
-        else:
-            return True
+        return ckpt.checkpoint_exists(filepath, load_best)
 
     def restore_checkpoint(
         self,
@@ -941,17 +955,52 @@ class trainer:
         filepath=".",
         filename="checkpoint",
         modelonly=False,
+        honor_resume_from=False,
     ):
-        modelfile = filepath + (
-            "/model_best.pth.tar" if load_best else "/" + filename + ".pth.tar"
-        )
-        state = torch.load(modelfile, map_location="cpu", weights_only=False)
+        # honor_resume_from only for our own outdir: a pretraindir load must not
+        # be redirected by this run's resume_from.
+        if honor_resume_from:
+            modelfile = ckpt.resolve_resume_target(
+                filepath, load_best, self.config.get("resume_from", "latest")
+            )
+        else:
+            modelfile = ckpt.link_path(filepath, load_best)
+        try:
+            state = torch.load(modelfile, map_location="cpu", weights_only=False)
+        except Exception as e:
+            raise RuntimeError(
+                "Failed to load %s (%s). Other checkpoints in %s: %s. Point "
+                "resume_from at one of them to recover."
+                % (modelfile, e, filepath, ckpt.list_checkpoints(filepath))
+            )
         if "best_val_metric" in state:
-            self.best_val_metric = state["best_val_metric"]
+            want = self.config.get("select_metric", "val_loss")
+            had = state.get("select_metric", "val_discharge_rmse")
+            if had != want:
+                # Bars on different metrics share no scale.
+                self.best_val_metric = float("inf")
+                if ismain():
+                    print(
+                        "Selection metric changed (%s -> %s); best-so-far reset"
+                        % (had, want)
+                    )
+            else:
+                self.best_val_metric = state["best_val_metric"]
+            if had == want and "val_metric" not in state and not modelonly and ismain():
+                # Legacy checkpoints stored this epoch's score under
+                # best_val_metric, so recover the real bar from the pinned best.
+                self.best_val_metric = min(
+                    self.best_val_metric, ckpt.pinned_best_metric(filepath)
+                )
             if ismain():
+                own = state.get("val_metric")
                 print(
-                    "Restoring checkpoint at Epoch %d with the metric %1.2e (global)"
-                    % (state["epoch"], self.best_val_metric)
+                    "Restoring checkpoint at Epoch %d (best so far %1.2e%s)"
+                    % (
+                        state["epoch"],
+                        self.best_val_metric,
+                        "" if own is None else ", this epoch %1.2e" % own,
+                    )
                     + (" (best)" if load_best else "")
                 )
         nn.modules.utils.consume_prefix_in_state_dict_if_present(

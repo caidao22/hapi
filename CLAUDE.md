@@ -103,6 +103,36 @@ Role-aware patch embedding keeps prognostic / forcing / static branches separate
 - Epoch timer shows wall-clock time (includes data loading); `--gpu_prof` adds CUDA event-based GPU compute time
 - Two optimizer param groups: model params (with LR schedule) and uncertainty log-vars (fixed LR). When `fine_tune: true`, uncertainty log-vars are frozen (`requires_grad=False`) so the model is forced to reduce multi-step rollout error rather than re-weighting losses to absorb it
 - Learning rates scaled by `sqrt(batch_size * world_size)` (square-root scaling for AdamW)
+- **`checkpointing.py`** owns the on-disk layout: naming, symlinks, retention,
+  legacy adoption, and the `metrics.csv` journal. Plain module functions taking
+  a directory, so it is testable without building a trainer. Loading a
+  checkpoint *into* a model stays in `trainer.restore_checkpoint`, which is
+  entangled with schema remapping and optimizer state
+- One real file per retained epoch, `ckpt_<epoch>.pth.tar`; `checkpoint.pth.tar`
+  (latest) and `model_best.pth.tar` (best, pinned against rotation) are symlinks
+  onto them, so every consumer still opens the two familiar names. Retention is
+  the `save_last` (default 2) newest plus the pinned best; `resume_from` selects
+  `latest` / `best` / an explicit epoch. Files are written `.tmp` then renamed so
+  **visible implies complete** — a truncated file would otherwise be picked by
+  resume and counted toward `save_last`. Legacy runs with two regular files are
+  adopted into the scheme on the first save
+- Selection uses `select_metric` (default `val_loss`, lower is better; it runs
+  negative). A checkpoint records which metric its bar refers to, and a restore
+  under a different `select_metric` resets the bar to `inf` rather than
+  inheriting a number from another scale
+- `best_val_metric` in a checkpoint is the **running best**, `val_metric` is what
+  that epoch scored. Both files are resumable so both need the bar; storing the
+  current score under `best_val_metric` reset the bar on every restart. Legacy
+  checkpoints, which lack `val_metric`, recover the bar from the pinned best
+- `metrics.csv` in `outdir` is an append-only journal, one row per epoch, `job`
+  column separating chain segments. It carries one column per lead
+  (`val_discharge_rmse_step1..N`) plus the pooled figure, so a selection rule can
+  be recomputed after the fact; each checkpoint stores the same set under
+  `val_metrics`. The pooled figure weights leads by squared error, so selecting
+  on it is close to selecting on the longest lead alone. Resuming from the best
+  checkpoint replays epochs, so take the last row per epoch
+- `metrics.csv` columns are positional against the **header on disk**, not the
+  row's own key order; `_widen_header` rewrites the file when a run adds a column
 - **wandb runs on rank 0 only** — every logged metric is all-reduced, so
   per-rank runs would carry identical series. `train_loss` is all-reduced at the
   end of `train_one_epoch` for the same reason
@@ -120,7 +150,6 @@ Role-aware patch embedding keeps prognostic / forcing / static branches separate
 - `val_discharge_rmse_worst` is the largest single-batch discharge RMSE in the
   val set, `MAX`-reduced. It catches a lone date blowing up, which the pooled
   figure barely registers. Diagnostic only, never selected on
-- Checkpoints saved atomically (write .tmp then rename) to prevent corruption
 - `torch_compile` (on by default) compiles in `get_model()`, so `inference` compiles too. Any launcher must export `HAPI_OPTIMIZE_DDP=0` at **any node count** — DDPOptimizer's graph split crashes inductor's partitioner within a single node too, not just across nodes. Requires torch 2.10 — 2.13 fails with `query: last dimension must be contiguous`
 - **`broadcast_buffers=False` on the DDP wrap is what lets `steps > 1` compile.** DDP's default re-broadcasts every buffer in place on *every* forward, so a `k`-step rollout bumps a buffer's version counter `k` times while the compiled graph holds it saved, and AOTAutograd rejects the backward with `[192] is at version 4; expected version 3` (`[192]` is `attn.k_bias`). Eager never saves `k_bias` and single-step bumps once, so only compiled multi-step breaks (bisected in job 54068; `static_graph` and `optimize_ddp` move nothing). Safe because nothing here needs syncing — no BatchNorm, every buffer a rank-identical constant — and `get_model` raises if a BatchNorm ever appears
 
@@ -217,7 +246,7 @@ splits:
 
 Train/val must be disjoint and ordered (train < val < test on the calendar) — `config_utils.parse_splits` enforces this. Training loads `train_range ∪ val_range`; inference loads only `test_range`.
 
-Operational fields: `loss`, `uncertainty_loss`, `steps` (rollout length), `history_size`, `mmapdir` (local scratch for mmap copies), `hot_start` / `fine_tune`, `amp`.
+Operational fields: `loss`, `uncertainty_loss`, `steps` (rollout length), `history_size`, `mmapdir` (local scratch for mmap copies), `hot_start` / `fine_tune`, `amp`, `save_last` (retained checkpoints, default 2), `resume_from` (`latest` / `best` / epoch number), `select_metric` (key from `val_logs` that picks the best checkpoint, default `val_loss`).
 
 Model params nested under `parameters`: `model`, `patch_size`, `embed_dim`, `window_size`, `depths`, `gated_attn`, `use_fused_attn`, `use_checkpoint` (gradient checkpointing), LR schedule fields.
 
