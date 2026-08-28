@@ -735,11 +735,11 @@ class trainer:
 
         # Module.compile(), not torch.compile(model): the latter prefixes every
         # state_dict key with `_orig_mod.` and breaks hot_start. Before the DDP
-        # wrap so DDPOptimizer sees the frame. 1.66x on 8x A100-40GB.
+        # wrap, so DDP wraps the compiled module. 1.66x on 8x A100-40GB.
         if self.config["parameters"].get("torch_compile", True):
             compile_mode = self.config["parameters"].get("torch_compile_mode", "default")
-            # HAPI_OPTIMIZE_DDP=0 disables DDPOptimizer; the launcher sets it for
-            # multi-node, where its graph split breaks inductor's partitioner.
+            # Every launcher sets this: DDPOptimizer's graph split breaks
+            # inductor's partitioner, at any node count.
             if os.environ.get("HAPI_OPTIMIZE_DDP") == "0":
                 torch._dynamo.config.optimize_ddp = False
             # Every (stage resolution, shifted-or-not) pair is a distinct graph,
