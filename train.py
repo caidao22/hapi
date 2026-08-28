@@ -776,18 +776,17 @@ class trainer:
         return model
 
     def train(self):
-        if self.config["wandblogger"]:
+        # Rank 0 only: metrics are all-reduced, so other ranks would duplicate.
+        if self.config["wandblogger"] and ismain():
             if wandb.run is not None:
                 # Already initialized (e.g. by sweep agent), reuse existing run
                 run = wandb.run
-            elif (
-                self.conn.isdistributed and self.conn.rank % 8 == 0
-            ):  # culprit: wandb sweep does not work for multi-rank training since config parameters do not exist on some ranks
+            elif self.conn.isdistributed:
                 run = wandb.init(
                     dir=self.config["outdir"],
                     project="hapi",
                     group=self.config["group"],
-                    id=self.config["group"] + "_rank" + str(self.conn.rank),
+                    id=self.config["group"] + "_rank0",
                     resume=("allow" if self.config["hot_start"] else None),
                     # config=self.config["parameters"], # buggy init() changes entry type to string
                 )
@@ -1049,15 +1048,12 @@ class trainer:
             amp_ctx = torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=self.use_amp)
             amp_ctx.__enter__()
             per_var_steps = [] if ismain() and i == 0 else None
-            # Pushforward trick: intermediate rollout steps are detached so
-            # gradients only flow through the final step.  We avoid
-            # torch.no_grad() because it corrupts the autocast weight cache
-            # that gradient checkpointing relies on during recomputation.
-            # Detach frees each intermediate graph immediately, keeping peak
-            # memory at ~1 forward/backward pass.
-            # First batch of each epoch uses the full horizon so the diagnostic
-            # per-variable table covers every rollout step.
-            k_eff = steps if i == 0 else k_rng.randint(1, steps)
+            # Full BPTT through the rollout, so memory grows with rollout
+            # length; the pushforward detach that would bound it is below, off.
+            # Batch 0 takes the full horizon for the diagnostic table; the next
+            # steps-1 walk k down to 1. Each k is its own inductor compile, done
+            # while memory is cold enough to load its cubin.
+            k_eff = steps - i if i < steps else k_rng.randint(1, steps)
             for j in range(k_eff):  # multistep rollout (k_eff <= steps)
                 is_last_step = (j == k_eff - 1)
                 output = self.model(input)  # input [B T C H W]
@@ -1100,8 +1096,9 @@ class trainer:
                             )
                         loss = loss + bsp_weight_eff * bsp_term
                 else:
-                    # Detach to stop gradients — frees the intermediate graph
-                    # output = output.detach()  # pushforward trick disabled: full BPTT through rollout
+                    # Detach rather than no_grad(): no_grad corrupts the
+                    # autocast weight cache gradient checkpointing recomputes from.
+                    # output = output.detach()  # pushforward disabled: full BPTT
                     if per_var_steps is not None:
                         _, per_var = self.criterion(output, target[:, j : j + 1, :self.num_prognostic])
                         per_var_steps.append(per_var)
@@ -1166,22 +1163,43 @@ class trainer:
                 if self.loss_params is not None:
                     self.optimizer.param_groups[1]["lr"] = self.uncertainty_lr
         epoch_time = timeit.default_timer() - epoch_start
-        avg_loss = (tr_loss_sum / tr_loss_count).item()
-        logs = {"loss": avg_loss}
+        loss_mean = tr_loss_sum / tr_loss_count  # over this rank's batches
+        if self.conn.isdistributed:
+            # DistributedSampler pads to equal batch counts, so a plain average
+            # is the mean over all of train.
+            dist.all_reduce(loss_mean, op=dist.ReduceOp.AVG)
+        train_loss = loss_mean.item()
+        logs = {"loss": train_loss}
         if ismain():
             if track_gpu:
                 # .item() above syncs CUDA; now we can query event elapsed times
                 gpu_time = sum(s.elapsed_time(e) for s, e in gpu_events) / 1000.0
                 print(
-                    "── Train Epoch %5d  │  time: %7.1fs (gpu: %5.1fs)  │  avg loss: %.2e"
-                    % (epoch + 1, epoch_time, gpu_time, avg_loss)
+                    "── Train Epoch %5d  │  time: %7.1fs (gpu: %5.1fs)  │  train_loss: %.2e"
+                    % (epoch + 1, epoch_time, gpu_time, train_loss)
                 )
             else:
                 print(
-                    "── Train Epoch %5d  │  time: %7.1fs  │  avg loss: %.2e"
-                    % (epoch + 1, epoch_time, avg_loss)
+                    "── Train Epoch %5d  │  time: %7.1fs  │  train_loss: %.2e"
+                    % (epoch + 1, epoch_time, train_loss)
                 )
         return epoch_time, logs
+
+    def _all_reduce_np(self, value, op=dist.ReduceOp.AVG):
+        """All-reduce a scalar or small array across ranks, returning like-for-like.
+
+        all_reduce rather than reduce-to-0: wandb is initialised on every
+        rank % 8 == 0, so those ranks must hold the real value too, not the
+        partial that dist.reduce would leave them with.
+        """
+        t = torch.as_tensor(
+            np.ascontiguousarray(value), device=self.device, dtype=torch.float64
+        )
+        dist.all_reduce(t, op=op)
+        out = t.cpu().numpy()
+        # ascontiguousarray makes a 0-d input shape (1,), so test the input's
+        # rank; .item() because float() on a shape-(1,) array is deprecated.
+        return out.item() if np.ndim(value) == 0 else out.reshape(np.shape(value))
 
     def validate_one_epoch(self, epoch):
         val_time = 0
@@ -1210,6 +1228,7 @@ class trainer:
                 amp_ctx = torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=self.use_amp)
                 amp_ctx.__enter__()
                 per_var_accum = 0
+                loss_accum = 0
                 per_step_mse_phy = []  # per-step MSE for each rollout step
                 for j in range(steps):  # multistep rollout
                     output = self.model(input)
@@ -1217,6 +1236,7 @@ class trainer:
                         output = output * self._masks_prognostic
                     loss_scalar, per_var = self.criterion(output, target[:, j : j + 1, :self.num_prognostic])
                     per_var_accum = per_var_accum + per_var
+                    loss_accum = loss_accum + loss_scalar
                     # Clip after the loss above but before the physical metrics
                     # and feed-back: the loss stays comparable with training,
                     # the metrics with inference. Re-mask after — see inference.py.
@@ -1252,8 +1272,9 @@ class trainer:
                             + self.ploss_model(input, input_target)
                             * self.config["perceptual_loss"]
                         )
-                # val_loss matches training: last-step loss only
-                loss = loss_scalar
+                # Mean over leads: matches the training objective in expectation
+                # (k ~ U{1, steps}). The last iteration alone scores only lead N.
+                loss = loss_accum / steps
                 per_var_accum = per_var_accum / steps
                 if self.ploss_model is not None:
                     loss = loss + ploss
@@ -1272,31 +1293,61 @@ class trainer:
                     )
         if was_training:
             self.model.train()
-        # Weight by batch size so each sample contributes equally
-        # (accounts for a potentially smaller final batch)
+        # Weighted by batch size so each sample counts equally -- the final
+        # batch may be smaller.
         n = np.array(val_n)
-        avg_loss = np.average(val_loss, weights=n)
-        avg_per_var = np.average(val_per_var, axis=0, weights=n)
+        loss_local = np.average(val_loss, weights=n)
+        per_var_local = np.average(val_per_var, axis=0, weights=n)
         # val_per_var_rmse_phy: list of (steps, num_prognostic) arrays
-        avg_mse_phy = np.average(val_per_var_rmse_phy, axis=0, weights=n)  # (steps, num_prognostic)
-        # Per-step RMSE: sqrt of per-step average MSE
-        per_step_rmse_phy = np.sqrt(avg_mse_phy)  # (steps, num_prognostic)
-        # Average RMSE across steps (sqrt of mean MSE across steps)
-        avg_rmse_phy = np.sqrt(avg_mse_phy.mean(axis=0))  # (num_prognostic,)
-        discharge_rmse = float(avg_rmse_phy[0])
-        discharge_rmse_step1 = float(per_step_rmse_phy[0, 0])
-        logs = {"val_loss": avg_loss, "val_discharge_rmse": discharge_rmse}
+        mse_phy_local = np.average(val_per_var_rmse_phy, axis=0, weights=n)
+        # Worst single batch: a lone blown-up date barely shifts the pooled
+        # figure. Diagnostic; never selected on.
+        rmse_batches = np.sqrt(np.array(val_per_var_rmse_phy).mean(axis=1)[:, 0])
+        rmse_worst_local = float(rmse_batches.max())
+        # Reduce before anything reads these, so print, wandb and selection
+        # agree. MSE crosses the wire, root taken once below: averaging
+        # per-rank RMSEs is biased low by Jensen.
+        if self.conn.isdistributed:
+            loss_full = self._all_reduce_np(loss_local)
+            per_var_full = self._all_reduce_np(per_var_local)
+            mse_phy_full = self._all_reduce_np(mse_phy_local)
+        else:
+            loss_full, per_var_full = loss_local, per_var_local
+            mse_phy_full = mse_phy_local
+        per_step_rmse_phy = np.sqrt(mse_phy_full)  # (steps, num_prognostic)
+        # Mean MSE across leads, one root -- not a mean of per-lead RMSEs.
+        rmse_phy_pooled = np.sqrt(mse_phy_full.mean(axis=0))  # (num_prognostic,)
+        discharge_rmse = float(rmse_phy_pooled[0])
+        logs = {"val_loss": loss_full, "val_discharge_rmse": discharge_rmse}
         if steps > 1:
-            logs["val_discharge_rmse_step1"] = discharge_rmse_step1
+            for k in range(steps):
+                logs["val_discharge_rmse_step%d" % (k + 1)] = float(
+                    per_step_rmse_phy[k, 0]
+                )
+        logs["val_discharge_rmse_worst"] = (
+            self._all_reduce_np(rmse_worst_local, op=dist.ReduceOp.MAX)
+            if self.conn.isdistributed
+            else rmse_worst_local
+        )
         if ismain():
             print(
-                "── Valid Epoch %5d  │  time: %7.1fs  │  avg loss: %.2e  │  discharge RMSE: %.2e"
-                % (epoch + 1, val_time, avg_loss, discharge_rmse)
+                "── Valid Epoch %5d  │  time: %7.1fs  │  val_loss: %.2e  │  discharge RMSE: %.2e"
+                % (epoch + 1, val_time, loss_full, discharge_rmse)
             )
+            extra = []
             if steps > 1:
-                print("   step-1 discharge RMSE: %.2e" % discharge_rmse_step1)
+                extra.append(
+                    "discharge RMSE by lead: "
+                    + "  ".join(
+                        "s%d %.2e" % (k + 1, per_step_rmse_phy[k, 0])
+                        for k in range(steps)
+                    )
+                )
+            extra.append("worst batch %.2e" % logs["val_discharge_rmse_worst"])
+            if extra:
+                print("   " + "  │  ".join(extra))
             rmse_for_table = list(per_step_rmse_phy) if steps > 1 else per_step_rmse_phy[0]
-            print(_format_var_table(self.out_variables[:self.num_prognostic], avg_per_var, per_var_rmse_phy=rmse_for_table))
+            print(_format_var_table(self.out_variables[:self.num_prognostic], per_var_full, per_var_rmse_phy=rmse_for_table))
         return val_time, logs
 
     def mem_prof(self):

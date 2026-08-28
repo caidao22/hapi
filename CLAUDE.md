@@ -97,11 +97,29 @@ Role-aware patch embedding keeps prognostic / forcing / static branches separate
 - Multi-step autoregressive rollout backpropagates through every step, so memory grows with rollout length. The pushforward trick — `detach()` on intermediates, which would make it constant — is present but commented out in `train.py`
 - Loss computed on the final rollout step only; zero thresholding applied at intermediate steps before feed-back (matches inference), not at the last step (preserves full gradient signal)
 - Training table shows per-variable loss for each rollout step (single column for `steps=1`, one column per step for `steps>1`)
-- Validation reports per-step physical RMSE; `val_discharge_rmse` is the average across steps, `val_discharge_rmse_step1` is logged separately when `steps>1` for comparison with single-step training
+- Validation reports per-step physical RMSE; `val_discharge_rmse` pools MSE across steps, and `val_discharge_rmse_step1..N` are logged separately when `steps>1`
+- **`val_loss` averages the per-step losses**, matching the training objective in expectation: training takes the loss at the final step of a `k`-step rollout with `k ~ U{1, steps}`, so `E_k[L_k] = mean_k L_k`. It is the default selection metric, and steadier epoch to epoch than `val_discharge_rmse`
 - Loss accumulated on GPU via `loss.detach()` (no per-step `loss.item()` sync barrier), single `.item()` at epoch end
 - Epoch timer shows wall-clock time (includes data loading); `--gpu_prof` adds CUDA event-based GPU compute time
 - Two optimizer param groups: model params (with LR schedule) and uncertainty log-vars (fixed LR). When `fine_tune: true`, uncertainty log-vars are frozen (`requires_grad=False`) so the model is forced to reduce multi-step rollout error rather than re-weighting losses to absorb it
 - Learning rates scaled by `sqrt(batch_size * world_size)` (square-root scaling for AdamW)
+- **wandb runs on rank 0 only** — every logged metric is all-reduced, so
+  per-rank runs would carry identical series. `train_loss` is all-reduced at the
+  end of `train_one_epoch` for the same reason
+- Validation metrics are all-reduced inside `validate_one_epoch`, before the
+  print and before `wandb.log`; they used to be reduced after both, so console
+  and wandb showed rank 0's shard while selection used the average. **MSE
+  crosses the wire and the root is taken once** — averaging per-rank RMSEs is
+  biased low by Jensen. Equal weighting across ranks is right because
+  `DistributedSampler` pads every rank to the same shard size. Naming follows the
+  scope: `_local` is this rank's shard, `_full` the whole val set
+- That padding **duplicates samples**: 365 val days over 40 ranks become 10 each
+  = 400, so 35 days are counted twice. Selection is unaffected — val does not
+  shuffle, so the reweighting is identical every epoch — but absolute values do
+  not compare across world sizes
+- `val_discharge_rmse_worst` is the largest single-batch discharge RMSE in the
+  val set, `MAX`-reduced. It catches a lone date blowing up, which the pooled
+  figure barely registers. Diagnostic only, never selected on
 - Checkpoints saved atomically (write .tmp then rename) to prevent corruption
 - `torch_compile` (on by default) compiles in `get_model()`, so `inference` compiles too. Any launcher must export `HAPI_OPTIMIZE_DDP=0` at **any node count** — DDPOptimizer's graph split crashes inductor's partitioner within a single node too, not just across nodes. Requires torch 2.10 — 2.13 fails with `query: last dimension must be contiguous`
 - **`broadcast_buffers=False` on the DDP wrap is what lets `steps > 1` compile.** DDP's default re-broadcasts every buffer in place on *every* forward, so a `k`-step rollout bumps a buffer's version counter `k` times while the compiled graph holds it saved, and AOTAutograd rejects the backward with `[192] is at version 4; expected version 3` (`[192]` is `attn.k_bias`). Eager never saves `k_bias` and single-step bumps once, so only compiled multi-step breaks (bisected in job 54068; `static_graph` and `optimize_ddp` move nothing). Safe because nothing here needs syncing — no BatchNorm, every buffer a rank-identical constant — and `get_model` raises if a BatchNorm ever appears
