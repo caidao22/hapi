@@ -36,7 +36,8 @@ from distributed import (
 from torch.nn.modules.utils import consume_prefix_in_state_dict_if_present
 
 from models.swin_transformer_v2 import SwinTransformerV2
-from loss import build_loss, PerceptualLoss, build_bsp_loss
+from loss import (build_loss, loss_total, PerceptualLoss, build_bsp_loss,
+                  prior_weight_array, CUSTOM_LOSSES)
 
 torch.set_float32_matmul_precision("high")
 torch.backends.cudnn.allow_tf32 = True
@@ -420,89 +421,123 @@ def _print_migration_report(report):
 
 
 
-def _format_var_table(var_names, per_var_losses, prior_wt=None, unc_wt=None, log_var=None, per_var_rmse_phy=None, indent=8):
-    """Return a formatted vertical table of per-variable losses and weights.
+def _to_numpy(x):
+    return x.detach().cpu().numpy() if hasattr(x, "detach") else np.asarray(x)
 
-    Args:
-        var_names:      list of variable names (all output variables).
-        per_var_losses: per-variable loss values, or a list of them (one per rollout step).
-        prior_wt:       prior weights from config (prognostic variables only), or None.
-        unc_wt:         learned precision 1/σ², i.e. exp(-log_vars)
-                        (prognostic variables only), or None.
-        log_var:        raw learnable log-variance params (prognostic variables only), or None.
-        per_var_rmse_phy: per-variable RMSE in physical (unnormalized) scale, or None.
-        indent:         number of leading spaces for centering.
+
+def _col(title, fmt):
+    """A column: header text, cell format, and the width the format prints.
+
+    The width is *derived* from the format, so a header, a rule and a cell
+    cannot disagree about it. ``fmt`` must therefore take one float.
     """
-    def _to_numpy(x):
-        return x.cpu().numpy() if hasattr(x, 'cpu') else x
+    return title, fmt, len(fmt % 0.0)
 
-    # Normalize per_var_losses to a list of arrays (one per rollout step)
-    if isinstance(per_var_losses, list):
-        loss_steps = [_to_numpy(l) for l in per_var_losses]
-    else:
-        loss_steps = [_to_numpy(per_var_losses)]
-    n_steps = len(loss_steps)
 
-    p_vals = _to_numpy(prior_wt.detach()) if prior_wt is not None else None
-    u_vals = _to_numpy(unc_wt.detach()) if unc_wt is not None else None
-    lv_vals = _to_numpy(log_var.detach()) if log_var is not None else None
-    # Normalize per_var_rmse_phy to a list of arrays (one per rollout step)
-    if per_var_rmse_phy is not None:
-        if isinstance(per_var_rmse_phy, list):
-            rmse_steps = [_to_numpy(r) for r in per_var_rmse_phy]
-        else:
-            rmse_steps = [_to_numpy(per_var_rmse_phy)]
-    else:
-        rmse_steps = None
-    name_w = max(len(n) for n in var_names)
-    pad = ' ' * indent
+def _span(cols):
+    """Printed width of a group of columns joined by single spaces."""
+    return sum(c[2] for c in cols) + max(0, len(cols) - 1)
 
-    # Build header
-    if n_steps == 1:
-        header = f"{pad}{'Variable':<{name_w}}  {'Per-Var Loss':>12}"
-        sep_parts = [pad + '─' * name_w, '─' * 12]
-    else:
-        header = f"{pad}{'Variable':<{name_w}}"
-        sep_parts = [pad + '─' * name_w]
-        for s in range(n_steps):
-            header += f"  {f'Step {s+1}':>12}"
-            sep_parts.append('─' * 12)
-    if rmse_steps is not None:
-        if len(rmse_steps) == 1:
-            header += f"  {'RMSE_phy':>12}"
-            sep_parts.append('─' * 12)
-        else:
-            for s in range(len(rmse_steps)):
-                header += f"  {f'RMSE S{s+1}':>12}"
-                sep_parts.append('─' * 12)
-    if p_vals is not None:
-        header += f"  {'Prior Wt':>12}"
-        sep_parts.append('─' * 12)
-    if lv_vals is not None:
-        header += f"  {'log σ²':>12}"
-        sep_parts.append('─' * 12)
-    if u_vals is not None:
-        header += f"  {'1/σ²':>12}"
-        sep_parts.append('─' * 12)
-    sep = '  '.join(sep_parts)
 
-    lines = [header, sep]
-    for i, name in enumerate(var_names):
-        row = f"{pad}{name:<{name_w}}"
-        for losses in loss_steps:
-            row += f"  {losses[i]:>12.2e}"
-        if rmse_steps is not None:
-            for rmse in rmse_steps:
-                row += f"  {rmse[i]:>12.2e}"
-        if p_vals is not None:
-            row += f"  {p_vals[i]:>12.2e}" if i < len(p_vals) else f"  {'':>12}"
-        if lv_vals is not None:
-            row += f"  {lv_vals[i]:>12.2f}" if i < len(lv_vals) else f"  {'':>12}"
-        if u_vals is not None:
-            row += f"  {u_vals[i]:>12.2e}" if i < len(u_vals) else f"  {'':>12}"
-        lines.append(row)
-    lines.append(sep)
-    return '\n'.join(lines)
+def _epoch_columns(n_k, n_rmse, prior=True, precision=True, in_loss=True):
+    """``(left, right, n_objective)`` -- which columns the epoch table has.
+
+    Single source: ``format_epoch_table`` renders these, ``epoch_block_width``
+    measures them before the epoch runs.
+    """
+    left = [_col("k=%d" % (s + 1), "%10.2e") for s in range(n_k)]
+    right = [_col("per_var", "%10.2e")]
+    if prior:
+        right.append(_col("prior", "%6.2f"))
+    if precision:
+        # %e: `_col` derives the width from `fmt % 0.0`, which only binds a
+        # format of fixed printed width. exp(-log σ²) is unbounded -- nothing
+        # floors log_vars -- and "%8.1f" % 1e6 overruns its own column.
+        right.append(_col("1/σ²", "%8.2e"))
+    if in_loss:
+        right += [_col("in_loss", "%9.3f"), _col("share", "%5.1f%%")]
+    n_obj = len(right)
+    right += [_col("rmse@%d" % (s + 1), "%10.2e") for s in range(n_rmse)]
+    return left, right, n_obj
+
+
+def epoch_block_width(n_k, n_rmse, prior=True, precision=True, in_loss=True,
+                      indent=2):
+    """Printed width of the epoch table, for sizing the rule above it.
+
+    Rendered through ``_row`` rather than re-derived from it: the separator
+    and the padding are stated once, in the function that prints them.
+    """
+    left, right, _ = _epoch_columns(n_k, n_rmse, prior, precision, in_loss)
+    return len(_row(" " * indent, "─" * VAR_NAME_W, left, right,
+                    lambda c: "─" * c[2]))
+
+
+def _row(pad, name, left, right, cell):
+    """One line, so headers, rules and data cannot drift apart."""
+    lhs = " ".join(cell(c) for c in left)
+    rhs = " ".join(cell(c) for c in right)
+    out = pad + name.ljust(VAR_NAME_W)
+    if lhs:
+        out += " " + lhs
+    return out + " │ " + rhs
+
+
+def format_epoch_table(var_names, val_per_var, val_rmse_phy, cols,
+                       train_by_k=None, prior_wt=None, precision=None,
+                       in_loss=None, footer=None, indent=2):
+    """The per-epoch table: train loss by rollout k on the left, validation on
+    the right. Both halves are epoch-level and all-reduced.
+
+    ``cols`` is ``trainer._cols``, the same dict ``epoch_block_width`` was sized
+    from, so the rule and the table cannot disagree about which optional columns
+    exist. The column *count* is still derived twice -- from ``config["steps"]``
+    there, from ``len(train_by_k)`` / ``len(val_rmse_phy)`` here -- and matches
+    on the only path that prints, after validation.
+
+    A value passed for a column ``cols`` excludes is simply not rendered.
+    """
+    pad = " " * indent
+    names = [short_var_name(n) for n in var_names]
+    per_var = _to_numpy(val_per_var)
+    rmse = [_to_numpy(r) for r in val_rmse_phy]
+    tk = [_to_numpy(t) for t in train_by_k] if train_by_k is not None else None
+    pw = _to_numpy(prior_wt) if prior_wt is not None else None
+    pr = _to_numpy(precision) if precision is not None else None
+    il = _to_numpy(in_loss) if in_loss is not None else None
+    total = float(il.sum()) if il is not None and il.sum() != 0 else None
+
+    left, right, obj_cols = _epoch_columns(len(tk) if tk else 0, len(rmse),
+                                           **cols)
+    # Keyed by column title: a KeyError here is a column _epoch_columns added
+    # with nothing to put in it.
+    vals = {"per_var": per_var, "prior": pw, "1/σ²": pr, "in_loss": il,
+            "share": (100 * il / total) if total else None}
+    vals.update(("k=%d" % (s + 1), v) for s, v in enumerate(tk or []))
+    vals.update(("rmse@%d" % (s + 1), v) for s, v in enumerate(rmse))
+
+    def cell(col, i):
+        v = vals[col[0]]
+        return " " * col[2] if v is None else col[1] % v[i]
+
+    # Every group is at least 10 wide, so these always fit and the header text
+    # does not change with `steps`.
+    head = pad + " " * VAR_NAME_W
+    if left:
+        head += " " + "train loss".ljust(_span(left))
+    head += " │ " + "valid loss".ljust(_span(right[:obj_cols])) + " valid rmse"
+    lines = [head]
+    lines.append(_row(pad, "variable", left, right,
+                      lambda c: c[0].rjust(c[2])))
+    rule = _row(pad, "─" * VAR_NAME_W, left, right,
+                lambda c: "─" * c[2])
+    lines.append(rule)
+    for i, name in enumerate(names):
+        lines.append(_row(pad, name, left, right, lambda c, i=i: cell(c, i)))
+    lines.append(rule)
+    if footer:
+        lines.append(pad + footer)
+    return "\n".join(lines)
 
 
 class trainer:
@@ -618,7 +653,9 @@ class trainer:
         )
         if ismain():
             elapsed = timeit.default_timer() - tr_start
-            print(f"Creating dataloaders takes {elapsed:.3f}s.")
+            print("  dataloaders  %.1fs   train %d batches   val %d batches"
+                  % (elapsed, len(self.train_dataloader),
+                     len(self.val_dataloader) if self.val_dataloader else 0))
             if print_summary:
                 print(format_variable_summary(
                     config, self.train_dataloader.dataset, self._bounds,
@@ -626,8 +663,23 @@ class trainer:
         self.print_rate = max(
             1, len(self.train_dataloader) // 4
         )  # frequency of printing the details
+        self.train_w = len(str(len(self.train_dataloader)))
+        # Set per epoch, consumed by train(). Kept off `logs`, which flows into
+        # wandb, the checkpoint and metrics.csv and must stay scalar.
+        self._train_by_k = None   # (steps, C) mean per-variable train loss
+        self._k_loss_ref = None   # (steps,) last epoch's mean loss per cohort
+        self._val_table = None    # (per_var, [rmse per lead], parts)
         # Choose variables for loss calculations
         self.criterion, self.loss_params = build_loss(config, self.device)
+        self._prior_wt = prior_weight_array(config, self.num_prognostic)
+        # Decided once: the rule is sized before the table exists, so both are
+        # built from this. Only the `wmae` / `wmse` criterion applies prior
+        # weights, so `prior` is dropped for a built-in loss.
+        self._cols = dict(prior=config["loss"] in CUSTOM_LOSSES,
+                          precision=self.loss_params is not None,
+                          in_loss=True)
+        self._block_w = epoch_block_width(
+            n_k=config["steps"], n_rmse=config["steps"], **self._cols)
         # Freeze uncertainty weights during finetuning: forces the model to
         # reduce multi-step rollout error rather than inflating σ² to absorb it.
         # `freeze_log_vars` overrides explicitly, so the loss-form ablation can
@@ -660,10 +712,9 @@ class trainer:
             config, self.device, mask=self._masks_prognostic
         )
         if self.bsp_module is not None:
-            pw = config.get("prior_weights")
-            self._bsp_var_weight = (
-                torch.tensor(pw[:self.num_prognostic], device=self.device)
-                if pw else torch.ones(self.num_prognostic, device=self.device)
+            self._bsp_var_weight = torch.tensor(
+                self._prior_wt, device=self.device,
+                dtype=torch.get_default_dtype(),
             )
             # Linear weight warmup from 0 -> bsp_weight over the first
             # `bsp_warmup_epochs`. Mitigates the huge first-batch shock
@@ -831,6 +882,41 @@ class trainer:
             )
         return model
 
+    def _epoch_footer(self, parts, total):
+        """``val_loss`` reconciled against the criterion's own terms.
+
+        The criterion returns the addends and the caller sums them, so this
+        only reports. ``other`` is whatever is not per-variable -- a scalar
+        perceptual term, say -- not a discrepancy.
+        """
+        named = "  +  ".join("%s %+.4f" % (k, v.sum()) for k, v in parts.items())
+        resid = total - sum(float(v.sum()) for v in parts.values())
+        if abs(resid) > 1e-4 * max(1.0, abs(total)):
+            named += "  +  other %+.4f" % resid
+        footer = "val_loss %+.4f  =  %s" % (total, named)
+        if self.loss_params is not None and not self.loss_params.requires_grad:
+            footer += "   (reg constant, log σ² frozen)"
+        return footer
+
+    def _print_epoch_table(self, val_logs):
+        """This epoch's table, printed after the selection line."""
+        if self._val_table is None:
+            return
+        per_var, rmse_rows, parts = self._val_table
+        footer = self._epoch_footer(parts, val_logs["val_loss"])
+        precision = (torch.exp(-self.loss_params.detach())
+                     if self.loss_params is not None else None)
+        print()
+        print(format_epoch_table(
+            self.out_variables[:self.num_prognostic], per_var, rmse_rows,
+            self._cols,
+            train_by_k=self._train_by_k,
+            prior_wt=self._prior_wt,
+            precision=precision,
+            in_loss=parts.get("data"),
+            footer=footer,
+        ), flush=True)
+
     def train(self):
         # Rank 0 only: metrics are all-reduced, so other ranks would duplicate.
         if self.config["wandblogger"] and ismain():
@@ -861,6 +947,12 @@ class trainer:
         self.config["parameters"]["min_lr"] = lr_scale * self.min_lr
         self.current_epoch = 0
         self.best_val_metric = float("inf")
+        # Per-run, like the two above: train_sweep builds one trainer and calls
+        # train() once per sweep run, so a stale k-cohort reference would have
+        # the next run's first epoch printing deltas against the last one's model.
+        self._train_by_k = None
+        self._k_loss_ref = None
+        self._val_table = None
         self.model = self.get_model()
         self.ploss_model = None
         if "perceptual_loss" in self.config and self.config["perceptual_loss"] != 0:
@@ -924,6 +1016,12 @@ class trainer:
                     self.val_dataloader.sampler, DistributedSampler
                 ):
                     self.val_dataloader.sampler.set_epoch(epoch)
+            if ismain():
+                # Ahead of the epoch's output, so no line is orphaned from it.
+                head = "━━ Epoch %d / %d " % (
+                    epoch + 1, self.config["parameters"]["epochs"])
+                print("\n" + head + "━" * max(4, self._block_w - len(head)),
+                      flush=True)
             tr_time, tr_logs = self.train_one_epoch(epoch)
             if not self.config["no_validation"]:
                 val_time, val_logs = self.validate_one_epoch(epoch)
@@ -944,12 +1042,12 @@ class trainer:
                 else:
                     is_best = False
                 print(
-                    "   select %s: %.4g  │  best so far: %.4g%s"
+                    "  select %s %+.6g   best %+.6g%s"
                     % (
                         select_metric,
                         metric_value,
                         self.best_val_metric,
-                        "  (new best)" if is_best else "",
+                        "   ← new best" if is_best else "",
                     )
                 )
                 state = {
@@ -960,6 +1058,10 @@ class trainer:
                     "val_metric": metric_value,
                     "val_metrics": dict(val_logs),
                     "best_val_metric": self.best_val_metric,
+                    # Reference for next epoch's batch lines; without it the
+                    # first epoch of every chain segment prints a bare k.
+                    "k_loss_ref": (None if self._k_loss_ref is None
+                                   else self._k_loss_ref.tolist()),
                     "model_state": self.model.state_dict(),
                     "optimizer_state": self.optimizer.state_dict(),
                     "loss_params": self.loss_params.detach().cpu() if self.loss_params is not None else None,
@@ -987,17 +1089,31 @@ class trainer:
                         "lr": "%.6g" % self.optimizer.param_groups[0]["lr"],
                     }
                 )
-                self.append_metrics_row(row, filepath=self.config["checkpoint_path"])
-                if self.config.get("save_checkpoint", True):
-                    self.save_checkpoint(
-                        state, is_best, filepath=self.config["checkpoint_path"]
+                # Both writes fail on the same full disk, so the table prints
+                # from `finally`. It stays after the save, not before: a
+                # formatter bug must not be able to cost a checkpoint.
+                try:
+                    self.append_metrics_row(
+                        row, filepath=self.config["checkpoint_path"]
                     )
+                    if self.config.get("save_checkpoint", True):
+                        saved = self.save_checkpoint(
+                            state, is_best, filepath=self.config["checkpoint_path"]
+                        )
+                        best_ep = ckpt.ckpt_epoch(saved["best"] or "")
+                        note = ("" if best_ep in (None, epoch + 1)
+                                else "   best %d" % best_ep)
+                        print("  ckpt   epoch %d%s   keeping %s"
+                              % (epoch + 1, note,
+                                 ", ".join(str(e) for e in saved["kept"])))
+                finally:
+                    self._print_epoch_table(val_logs)
             barrier()
         if self.config["wandblogger"] and ismain():
             wandb.finish()
 
     def save_checkpoint(self, state, is_best, filepath=".", filename="checkpoint"):
-        ckpt.save_checkpoint(
+        return ckpt.save_checkpoint(
             filepath, state, is_best, save_last=self.config.get("save_last", 2)
         )
 
@@ -1109,8 +1225,13 @@ class trainer:
             # changes: the remap functions produce tensors with correct shapes,
             # so the parameter count and order are unchanged.
             self.optimizer.load_state_dict(state["optimizer_state"])
-            
+
             self.current_epoch = state["epoch"]
+            # Length-gated: a fine-tune that changes `steps` must not inherit
+            # cohort means from a different rollout schedule.
+            ref = state.get("k_loss_ref")
+            if ref is not None and len(ref) == self.config["steps"]:
+                self._k_loss_ref = np.asarray(ref, dtype=float)
         if "loss_params" in state and self.loss_params is not None:
             saved_lp = state["loss_params"]
             # Handle old checkpoint format where loss_params was a list
@@ -1144,6 +1265,11 @@ class trainer:
         # rollout length gets gradient coverage. Seed by epoch so all DDP
         # ranks pick the same k sequence — otherwise slow ranks straggle.
         k_rng = random.Random(epoch)
+        # Accumulated on GPU and all-reduced at the end of the epoch, so no
+        # per-batch .item() sync.
+        k_var_sum = torch.zeros(steps, self.num_prognostic, device=self.device)
+        k_loss_sum = torch.zeros(steps, device=self.device)
+        k_cnt = torch.zeros(steps, device=self.device)
         for i, (input, target, _) in enumerate(self.train_dataloader):
             if track_gpu:
                 ev_start = torch.cuda.Event(enable_timing=True)
@@ -1157,12 +1283,11 @@ class trainer:
             self.optimizer.zero_grad()
             amp_ctx = torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=self.use_amp)
             amp_ctx.__enter__()
-            per_var_steps = [] if ismain() and i == 0 else None
             # Full BPTT through the rollout, so memory grows with rollout
             # length; the pushforward detach that would bound it is below, off.
-            # Batch 0 takes the full horizon for the diagnostic table; the next
-            # steps-1 walk k down to 1. Each k is its own inductor compile, done
-            # while memory is cold enough to load its cubin.
+            # The first `steps` batches walk k down from the full horizon to 1,
+            # so each k gets its own inductor compile while memory is cold
+            # enough to load its cubin.
             k_eff = steps - i if i < steps else k_rng.randint(1, steps)
             for j in range(k_eff):  # multistep rollout (k_eff <= steps)
                 is_last_step = (j == k_eff - 1)
@@ -1173,14 +1298,17 @@ class trainer:
                     # Loss on the final rollout step only.  No denoising here:
                     # the loss sees raw output for full gradient signal, and
                     # there is no feed-back after the last step.
-                    loss, per_var = self.criterion(output, target[:, j : j + 1, :self.num_prognostic])
-                    if per_var_steps is not None:
-                        per_var_steps.append(per_var.detach())
+                    parts, per_var = self.criterion(output, target[:, j : j + 1, :self.num_prognostic])
+                    k_var_sum[k_eff - 1] += per_var
+                    k_cnt[k_eff - 1] += 1
                     if self.ploss_model is not None:
                         input_target = torch.cat(
                             (input[:, :-1], target[:, j : j + 1, :self.num_prognostic]), dim=1
                         )
-                        loss = loss + self.ploss_model(input, input_target) * self.config["perceptual_loss"]
+                        parts["perceptual"] = (
+                            self.ploss_model(input, input_target)
+                            * self.config["perceptual_loss"]
+                        )
                     if self.bsp_module is not None:
                         bsp_per_var = self.bsp_module(
                             output, target[:, j : j + 1, :self.num_prognostic]
@@ -1192,7 +1320,7 @@ class trainer:
                             warmup_frac = 1.0
                         bsp_weight_eff = self.bsp_weight * warmup_frac
                         if i == 0 and ismain():
-                            base = loss.detach().item()
+                            base = loss_total(parts).detach().item()
                             bsp_raw = bsp_term.detach().item()
                             bsp_scaled = bsp_weight_eff * bsp_raw
                             print(
@@ -1204,14 +1332,15 @@ class trainer:
                                 f"ratio={bsp_scaled/max(base,1e-12):.3f}",
                                 flush=True,
                             )
-                        loss = loss + bsp_weight_eff * bsp_term
+                        # A scalar part, like `perceptual`: nothing reads the
+                        # training-side `parts` but `loss_total`, and the table
+                        # is built from `per_var` and from validation.
+                        parts["bsp"] = bsp_weight_eff * bsp_term
+                    loss = loss_total(parts)
                 else:
                     # Detach rather than no_grad(): no_grad corrupts the
                     # autocast weight cache gradient checkpointing recomputes from.
                     # output = output.detach()  # pushforward disabled: full BPTT
-                    if per_var_steps is not None:
-                        _, per_var = self.criterion(output, target[:, j : j + 1, :self.num_prognostic])
-                        per_var_steps.append(per_var)
                     # Clip before feeding back so training matches inference.
                     # Gradient flows through every step here (the detach above
                     # is off), so this zeros it on clipped cells -- accepted.
@@ -1227,14 +1356,6 @@ class trainer:
                         input[:, -1, self.num_prognostic:self.num_prognostic + self.num_forcing] = target[:, j, self.num_prognostic:]
                         if self._persist_ch:  # override with held analysis-time value
                             input[:, -1, self._persist_ch] = persist_vals
-            if per_var_steps:
-                prior_wt = torch.tensor(self.config["prior_weights"]) if "prior_weights" in self.config else None
-                unc_wt = torch.exp(-self.loss_params).detach() if self.loss_params is not None else None
-                log_var = self.loss_params.detach() if self.loss_params is not None else None
-                print('\n' + _format_var_table(
-                    self.out_variables, per_var_steps,
-                    prior_wt=prior_wt, unc_wt=unc_wt, log_var=log_var,
-                ))
             # backward must run inside autocast so that gradient checkpointing
             # recomputes activations under the same dtype context as forward
             loss.backward()
@@ -1245,29 +1366,31 @@ class trainer:
                 dist.all_reduce(self.loss_params.grad, op=dist.ReduceOp.AVG)
             self.optimizer.step()
             tr_loss_sum += loss.detach()
+            k_loss_sum[k_eff - 1] += loss.detach()
             tr_loss_count += 1
             if track_gpu:
                 ev_end = torch.cuda.Event(enable_timing=True)
                 ev_end.record()
                 gpu_events.append((ev_start, ev_end))
             if ismain() and (i == 0 or (i + 1) % self.print_rate == 0):
-                wt_info = ""
-                step_w = len(str(len(self.train_dataloader)))
-                lr_info = "lr: %.2e" % self.optimizer.param_groups[0]["lr"]
+                lr_info = "lr %.2e" % self.optimizer.param_groups[0]["lr"]
                 if self.loss_params is not None:
-                    lr_info += "  unc_lr: %.2e" % self.optimizer.param_groups[1]["lr"]
-                k_info = ("  k: %d/%d" % (k_eff, steps)) if steps > 1 else ""
+                    lr_info += "  ulr %.2e" % self.optimizer.param_groups[1]["lr"]
+                # Against its own k-cohort from last epoch: a bare batch loss
+                # mostly reports which k was drawn.
+                batch_loss = loss.item()
+                ref = self._k_loss_ref
+                if steps == 1:
+                    cohort = ""
+                elif ref is not None and np.isfinite(ref[k_eff - 1]):
+                    cohort = "  (k=%d mean %+.2f, %+.2f)" % (
+                        k_eff, ref[k_eff - 1], batch_loss - ref[k_eff - 1])
+                else:
+                    cohort = "  (k=%d)" % k_eff
                 print(
-                    "  [%5d/%*d]  loss: %.2e  %s%s%s"
-                    % (
-                        epoch + 1,
-                        step_w,
-                        i + 1,
-                        loss.item(),
-                        lr_info,
-                        wt_info,
-                        k_info,
-                    )
+                    "  train  [%*d/%d]  loss %+.3e%s   %s"
+                    % (self.train_w, i + 1, len(self.train_dataloader),
+                       batch_loss, cohort, lr_info)
                 )
             if hasattr(self, "lr_scheduler"):
                 self.lr_scheduler.step_update(epoch * len(self.train_dataloader) + i)
@@ -1280,23 +1403,29 @@ class trainer:
         loss_mean = tr_loss_sum / tr_loss_count  # over this rank's batches
         if self.conn.isdistributed:
             # DistributedSampler pads to equal batch counts, so a plain average
-            # is the mean over all of train.
+            # is the mean over all of train. k_cnt needs no reduce: k_rng is
+            # seeded by epoch, so every rank drew the same k sequence.
             dist.all_reduce(loss_mean, op=dist.ReduceOp.AVG)
+            dist.all_reduce(k_var_sum, op=dist.ReduceOp.AVG)
+            dist.all_reduce(k_loss_sum, op=dist.ReduceOp.AVG)
         train_loss = loss_mean.item()
         logs = {"loss": train_loss}
+        cnt = k_cnt.cpu().numpy()
+        safe = np.where(cnt > 0, cnt, 1.0)
+        self._train_by_k = np.where(
+            cnt[:, None] > 0, k_var_sum.cpu().numpy() / safe[:, None], np.nan)
+        self._k_loss_ref = np.where(
+            cnt > 0, k_loss_sum.cpu().numpy() / safe, np.nan)
         if ismain():
+            gpu = ""
             if track_gpu:
-                # .item() above syncs CUDA; now we can query event elapsed times
-                gpu_time = sum(s.elapsed_time(e) for s, e in gpu_events) / 1000.0
-                print(
-                    "── Train Epoch %5d  │  time: %7.1fs (gpu: %5.1fs)  │  train_loss: %.2e"
-                    % (epoch + 1, epoch_time, gpu_time, train_loss)
-                )
-            else:
-                print(
-                    "── Train Epoch %5d  │  time: %7.1fs  │  train_loss: %.2e"
-                    % (epoch + 1, epoch_time, train_loss)
-                )
+                # .item() above syncs CUDA; now the event times are readable.
+                gpu = "  (gpu %.1fs)" % (
+                    sum(a.elapsed_time(b) for a, b in gpu_events) / 1000.0)
+            print(
+                "  train  time %7.1fs%s   train_loss %+.4e   [all ranks]"
+                % (epoch_time, gpu, train_loss)
+            )
         return epoch_time, logs
 
     def _all_reduce_np(self, value, op=dist.ReduceOp.AVG):
@@ -1320,6 +1449,7 @@ class trainer:
         val_loss = []
         val_n = []
         val_per_var = []
+        val_parts = []          # per-variable loss terms, for the table footer
         val_per_var_rmse_phy = []
         steps = self.config["steps"]
         denorm = self.val_dataloader.dataset._custom_denormalize
@@ -1342,15 +1472,16 @@ class trainer:
                 amp_ctx = torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=self.use_amp)
                 amp_ctx.__enter__()
                 per_var_accum = 0
-                loss_accum = 0
+                parts_accum = {}
                 per_step_mse_phy = []  # per-step MSE for each rollout step
                 for j in range(steps):  # multistep rollout
                     output = self.model(input)
                     if self._masks_prognostic is not None:
                         output = output * self._masks_prognostic
-                    loss_scalar, per_var = self.criterion(output, target[:, j : j + 1, :self.num_prognostic])
+                    parts, per_var = self.criterion(output, target[:, j : j + 1, :self.num_prognostic])
                     per_var_accum = per_var_accum + per_var
-                    loss_accum = loss_accum + loss_scalar
+                    for key, term in parts.items():
+                        parts_accum[key] = parts_accum.get(key, 0) + term
                     # Clip after the loss above but before the physical metrics
                     # and feed-back: the loss stays comparable with training,
                     # the metrics with inference. Re-mask after — see inference.py.
@@ -1388,23 +1519,22 @@ class trainer:
                         )
                 # Mean over leads: matches the training objective in expectation
                 # (k ~ U{1, steps}). The last iteration alone scores only lead N.
-                loss = loss_accum / steps
                 per_var_accum = per_var_accum / steps
+                parts_accum = {k: v / steps for k, v in parts_accum.items()}
                 if self.ploss_model is not None:
-                    loss = loss + ploss
+                    parts_accum["perceptual"] = ploss  # scalar, and last lead only
+                loss = loss_total(parts_accum)
                 amp_ctx.__exit__(None, None, None)
                 val_loss.append(loss.item())
                 val_n.append(input.shape[0])
                 val_per_var.append(per_var_accum.cpu().numpy())
+                val_parts.append({
+                    k: v.detach().float().cpu().numpy()
+                    for k, v in parts_accum.items() if v.dim() > 0
+                })
                 val_per_var_rmse_phy.append([m.cpu().numpy() for m in per_step_mse_phy])
                 val_end = timeit.default_timer()
                 val_time += val_end - val_start
-                if ismain() and (i == 0 or (i + 1) % self.print_rate == 0):
-                    step_w = len(str(len(self.val_dataloader)))
-                    print(
-                        "  [%5d/%*d]  val_loss: %.2e"
-                        % (epoch + 1, step_w, i + 1, loss.item())
-                    )
         if was_training:
             self.model.train()
         # Weighted by batch size so each sample counts equally -- the final
@@ -1412,6 +1542,8 @@ class trainer:
         n = np.array(val_n)
         loss_local = np.average(val_loss, weights=n)
         per_var_local = np.average(val_per_var, axis=0, weights=n)
+        parts_local = {k: np.average([p[k] for p in val_parts], axis=0, weights=n)
+                       for k in val_parts[0]}
         # val_per_var_rmse_phy: list of (steps, num_prognostic) arrays
         mse_phy_local = np.average(val_per_var_rmse_phy, axis=0, weights=n)
         # Worst single batch: a lone blown-up date barely shifts the pooled
@@ -1424,9 +1556,12 @@ class trainer:
         if self.conn.isdistributed:
             loss_full = self._all_reduce_np(loss_local)
             per_var_full = self._all_reduce_np(per_var_local)
+            parts_full = {k: self._all_reduce_np(v)
+                          for k, v in parts_local.items()}
             mse_phy_full = self._all_reduce_np(mse_phy_local)
         else:
             loss_full, per_var_full = loss_local, per_var_local
+            parts_full = parts_local
             mse_phy_full = mse_phy_local
         per_step_rmse_phy = np.sqrt(mse_phy_full)  # (steps, num_prognostic)
         # Mean MSE across leads, one root -- not a mean of per-lead RMSEs.
@@ -1443,25 +1578,14 @@ class trainer:
             if self.conn.isdistributed
             else rmse_worst_local
         )
+        self._val_table = (per_var_full, list(per_step_rmse_phy), parts_full)
         if ismain():
             print(
-                "── Valid Epoch %5d  │  time: %7.1fs  │  val_loss: %.2e  │  discharge RMSE: %.2e"
-                % (epoch + 1, val_time, loss_full, discharge_rmse)
+                "  valid  time %7.1fs   val_loss %+.4e   discharge_rmse %.4e"
+                "   worst %.2e   [all ranks]"
+                % (val_time, loss_full, discharge_rmse,
+                   logs["val_discharge_rmse_worst"])
             )
-            extra = []
-            if steps > 1:
-                extra.append(
-                    "discharge RMSE by lead: "
-                    + "  ".join(
-                        "s%d %.2e" % (k + 1, per_step_rmse_phy[k, 0])
-                        for k in range(steps)
-                    )
-                )
-            extra.append("worst batch %.2e" % logs["val_discharge_rmse_worst"])
-            if extra:
-                print("   " + "  │  ".join(extra))
-            rmse_for_table = list(per_step_rmse_phy) if steps > 1 else per_step_rmse_phy[0]
-            print(_format_var_table(self.out_variables[:self.num_prognostic], per_var_full, per_var_rmse_phy=rmse_for_table))
         return val_time, logs
 
     def mem_prof(self):

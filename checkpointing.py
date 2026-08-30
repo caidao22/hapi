@@ -73,7 +73,11 @@ def point_link(dirpath, best, target):
 # --------------------------------------------------------------------------- #
 
 def save_checkpoint(dirpath, state, is_best, save_last=2):
-    """Write ``state`` as its epoch's file, repoint the symlinks, prune."""
+    """Write ``state`` as its epoch's file, repoint the symlinks, prune.
+
+    Returns what the directory holds afterwards: ``target`` (the file written),
+    ``best`` (what ``model_best`` resolves to), ``kept`` (retained epochs).
+    """
     adopt_legacy_checkpoints(dirpath)
     target = ckpt_name(state["epoch"])
     modelfile = os.path.join(dirpath, target)
@@ -97,6 +101,10 @@ def save_checkpoint(dirpath, state, is_best, save_last=2):
     if is_best:
         point_link(dirpath, True, target)
     prune_checkpoints(dirpath, save_last)
+    best_link = link_path(dirpath, True)
+    best = (os.path.basename(os.readlink(best_link))
+            if os.path.islink(best_link) else None)
+    return {"target": target, "best": best, "kept": list_checkpoints(dirpath)}
 
 
 def prune_checkpoints(dirpath, save_last=2):

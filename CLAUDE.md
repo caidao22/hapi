@@ -96,7 +96,52 @@ Role-aware patch embedding keeps prognostic / forcing / static branches separate
 ### Training Loop (train.py)
 - Multi-step autoregressive rollout backpropagates through every step, so memory grows with rollout length. The pushforward trick — `detach()` on intermediates, which would make it constant — is present but commented out in `train.py`
 - Loss computed on the final rollout step only; zero thresholding applied at intermediate steps before feed-back (matches inference), not at the last step (preserves full gradient signal)
-- Training table shows per-variable loss for each rollout step (single column for `steps=1`, one column per step for `steps>1`)
+- Console output is **one rule-delimited block per epoch**: `━━ Epoch N / M ━━…`,
+  the train batch lines, the `train` / `valid` summaries, `select`, `ckpt`, then
+  one table. `epoch_block_width` sizes the rule from the same `_epoch_columns`
+  layout the table renders from
+- The `metrics.csv` and checkpoint writes sit in one `try` with the table print
+  in the `finally`: both land in the same directory and fail together, and the
+  epoch's numbers reach the log before the error propagates. The table stays
+  downstream of the save so a formatter bug cannot cost a checkpoint
+- `train_one_epoch` and `validate_one_epoch` hand their table halves over on
+  `self._train_by_k` / `self._val_table`, not through `logs`, which flows into
+  wandb, the checkpoint and `metrics.csv` and must stay scalar
+- Table left half: per-variable train loss bucketed by rollout length `k`,
+  accumulated on GPU over every batch and all-reduced
+- Table right half: `per_var`, `prior`, `1/σ²`, `in_loss`, `share`, then physical
+  RMSE per lead. `in_loss` is the criterion's own `parts["data"]`; `per_var`
+  alone inverts the ranking, since a large precision or prior outranks a raw
+  error several times larger. `prior` is dropped for a built-in `nn.*` loss,
+  whose criterion branch ignores `prior_weights` (`loss.CUSTOM_LOSSES`)
+- Which optional columns exist is decided once, in `trainer._cols`, and handed to
+  both `epoch_block_width` and `format_epoch_table`. The column *count* is still
+  derived twice — the rule from `config["steps"]`, the table from
+  `len(train_by_k)` / `len(val_rmse_phy)` — and they agree on the only path that
+  prints, which is after validation ran
+- Column widths are derived from the cell format, `len(fmt % 0.0)` in `_col`, and
+  the rule is `_row` rendered with `─`. That binds only formats of fixed printed
+  width, so an unbounded column must be `%e`: `1/σ²` is `exp(-log σ²)` with
+  nothing flooring `log_vars`, and `"%8.1f" % 1e6` is nine characters in an
+  eight-wide column, shifting every column to its right. `prior` and `in_loss`
+  are bounded well below their widths in practice and stay `%f`
+- The footer reconciles `val_loss` against the same `parts`, one addend per term.
+  `other` is the part of the loss that is not per-variable (a scalar perceptual
+  term), not a discrepancy
+- Batch lines show the loss against **its own k-cohort mean from the previous
+  epoch**: a bare batch loss is mostly a readout of which `k` was drawn — cohort
+  means sit 0.5–0.8 apart (k=1 −7.24, k=2 −6.48, k=3 −5.95) against a ~0.4 spread
+  within a cohort. The reference is GPU-accumulated, so no per-batch `.item()`
+  sync is added, and it rides in the checkpoint as `k_loss_ref` so a chain
+  segment does not open with a bare `(k=N)`. Restore is gated on its length
+  matching `steps`, which can only differ on a `hot_start` resume — a `fine_tune`
+  warm start loads `modelonly=True` and never reads it
+- Validation prints no per-batch line: it is ~1.2 s against training's ~178 s,
+  and the failure it could show — one date blowing up — is already
+  `val_discharge_rmse_worst`. A hang inside validation is still located by the
+  block: the `train` summary lands and the `valid` summary does not
+- No per-lead **validation** loss: only the mean over leads is the objective, and
+  per-lead information is already there as physical RMSE
 - Validation reports per-step physical RMSE; `val_discharge_rmse` pools MSE across steps, and `val_discharge_rmse_step1..N` are logged separately when `steps>1`
 - **`val_loss` averages the per-step losses**, matching the training objective in expectation: training takes the loss at the final step of a `k`-step rollout with `k ~ U{1, steps}`, so `E_k[L_k] = mean_k L_k`. It is the default selection metric, and steadier epoch to epoch than `val_discharge_rmse`
 - Loss accumulated on GPU via `loss.detach()` (no per-step `loss.item()` sync barrier), single `.item()` at epoch end
@@ -127,6 +172,10 @@ Role-aware patch embedding keeps prognostic / forcing / static branches separate
   **visible implies complete** — a truncated file would otherwise be picked by
   resume and counted toward `save_last`. Legacy runs with two regular files are
   adopted into the scheme on the first save
+- `checkpointing.save_checkpoint` returns `{target, best, kept}` — what the
+  directory holds after the write and the prune — so the `ckpt` console line
+  reports the layout without re-reading the directory and getting a different
+  answer
 - Selection uses `select_metric` (default `val_loss`, lower is better; it runs
   negative). A checkpoint records which metric its bar refers to, and a restore
   under a different `select_metric` resets the bar to `inf` rather than
@@ -211,7 +260,26 @@ a reason only where it is not obvious.
 | 11 | uparea | log1p | |
 
 ### Loss (loss.py)
-`build_loss()` returns `(criterion, log_vars)`. Criterion signature: `(output, target) -> (scalar, per_var_detached)`.
+`build_loss()` returns `(criterion, log_vars)`. Criterion signature:
+`(output, target) -> (parts, per_var_detached)`.
+
+**The criterion returns its addends; the caller sums them** (`loss.loss_total`).
+`parts` maps a term name to its per-variable `(C,)` contribution — `data`
+always, `reg` when `uncertainty_loss` — each already carrying every factor the
+criterion applied: prior weight, precision, the `wmse` `0.5`, and, on the
+branches that end in a mean over variables, that mean's `1/C`. So
+`loss_total(parts) == sum(p.sum() for p in parts.values())` is the loss.
+
+The `1/C` is **not** uniform across branches: `wmae` / `wmse` without
+`uncertainty_loss` ends in a weighted *sum*, so its `data` is `weights *
+per_var` unscaled. Preserved from before the refactor, but it means `in_loss`
+and `share` are comparable only across runs sharing a loss form.
+
+Callers add their own entries before summing: `train_one_epoch` inserts
+`perceptual` and `bsp`, both scalar terms; `validate_one_epoch` averages the
+criterion's parts over leads, then adds `perceptual`. `per_var` stays the raw
+unweighted error, for the `per_var` column and the k-bucketed train
+accumulator.
 - `prior_weights`: static per-variable importance weights
 - `uncertainty_loss`: learnable log-variance per variable (Gaussian for MSE, Laplacian for MAE)
 - Prior weights scale the entire per-variable term (data + regularizer), preserving the learned variance equilibrium

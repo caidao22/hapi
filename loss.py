@@ -3,6 +3,39 @@ import torch.nn as nn
 import numpy as np
 
 
+#: The loss forms whose criterion applies ``prior_weights``; the built-in-nn
+#: branch below ignores them. The console table checks this before printing a
+#: ``prior`` column.
+CUSTOM_LOSSES = ("wmae", "wmse")
+
+
+def prior_weight_array(config, num_prognostic):
+    """Per-variable prior weights, as the criterion applies them.
+
+    Absent means uniform. Never normalized, so they scale the objective as well
+    as tilt it between variables. Single source: the criterion, the BSP term and
+    the reported decomposition all read this.
+    """
+    prior_weights = config.get("prior_weights", None)
+    if prior_weights is None:
+        return np.ones(num_prognostic)
+    assert len(prior_weights) >= num_prognostic, (
+        f"prior_weights length ({len(prior_weights)}) must be >= "
+        f"num_prognostic ({num_prognostic})"
+    )
+    return np.asarray(prior_weights[:num_prognostic], dtype=float)
+
+
+def loss_total(parts):
+    """The scalar a ``parts`` mapping adds up to.
+
+    Callers sum through here rather than tracking the terms themselves, so a
+    term added inside ``build_loss`` reaches the objective and the report
+    together.
+    """
+    return sum(p.sum() for p in parts.values())
+
+
 def build_loss(config, device):
     """
     Build the primary loss function from config.
@@ -17,7 +50,16 @@ def build_loss(config, device):
     control gradient priority without shifting the learned variance equilibrium.
 
     Returns:
-        criterion:   callable(output, target) -> (scalar_loss, per_var_loss_detached)
+        criterion:   callable(output, target) -> (parts, per_var_detached).
+                     ``parts`` maps a term name to its per-variable (C,)
+                     contribution, already carrying every factor this criterion
+                     applied -- prior weight, precision, the ``wmse`` ``0.5``,
+                     and, on the branches that end in a mean over variables,
+                     that mean's 1/C. (``wmae``/``wmse`` without uncertainty
+                     ends in a *sum*, so no 1/C there -- see the branches
+                     below.) The loss is ``loss_total(parts)``; callers may add
+                     their own entries before summing.
+                     ``per_var`` is the raw unweighted error, for reporting.
         log_vars:    nn.Parameter or None – learnable log-variance per prognostic
                      variable (non-None only when ``uncertainty_loss`` is enabled)
     """
@@ -25,15 +67,11 @@ def build_loss(config, device):
     num_forcing = config.get("num_forcing", 0)
     num_prognostic = config.get("num_prognostic", len(config["in_variables"]) - num_forcing - num_static)
 
-    prior_weights = config.get("prior_weights", None)
-    if prior_weights is not None:
-        assert len(prior_weights) >= num_prognostic, (
-            f"prior_weights length ({len(prior_weights)}) must be >= "
-            f"num_prognostic ({num_prognostic})"
-        )
-        weights = torch.tensor(prior_weights[:num_prognostic], device=device)
-    else:
-        weights = torch.ones(num_prognostic, device=device)
+    # dtype pinned: the array is float64, which would promote the loss scalar.
+    weights = torch.tensor(
+        prior_weight_array(config, num_prognostic),
+        device=device, dtype=torch.get_default_dtype(),
+    )
 
     step_decay = None
     if "loss_step_decay" in config:
@@ -57,7 +95,7 @@ def build_loss(config, device):
             log_vars = nn.Parameter(torch.zeros(num_prognostic, device=device))
 
     loss_type = config["loss"]
-    is_custom = loss_type in ("wmae", "wmse")
+    is_custom = loss_type in CUSTOM_LOSSES
 
     if is_custom:
         def base_error(output, target):
@@ -76,19 +114,20 @@ def build_loss(config, device):
             per_var = err.mean(dim=(0, 1, 3, 4))
 
             if uncertainty:
-                precision = torch.exp(-log_vars)
-                if loss_type == "wmse":
-                    # Gaussian likelihood: 0.5 * (1/σ²) * err² + 0.5 * log(σ²)
-                    # Prior weights scale the entire term to preserve
-                    # the learned variance equilibrium (exp(s_i) = MSE_i).
-                    scalar = (weights * (0.5 * precision * per_var + 0.5 * log_vars)).mean()
-                else:
-                    # Laplacian likelihood (MAE): (1/b) * |err| + log(b)
-                    scalar = (weights * (precision * per_var + log_vars)).mean()
+                # Gaussian (wmse): 0.5 * (1/σ²) * err² + 0.5 * log(σ²).
+                # Laplacian (wmae): (1/b) * |err| + log(b) -- no halving.
+                # Prior weights scale both terms, preserving the learned
+                # variance equilibrium (exp(s_i) = MSE_i). The 1/C is the
+                # criterion's mean over variables, folded in here so the parts
+                # sum to the loss.
+                half = 0.5 if loss_type == "wmse" else 1.0
+                scale = weights * half / num_prognostic
+                parts = {"data": scale * torch.exp(-log_vars) * per_var,
+                         "reg": scale * log_vars}
             else:
-                scalar = (weights * per_var).sum()
+                parts = {"data": weights * per_var}
 
-            return scalar, per_var.detach()
+            return parts, per_var.detach()
     else:
         # PyTorch built-in loss (e.g., "HuberLoss", "SmoothL1Loss")
         loss_fn = getattr(nn, loss_type)(reduction="none")
@@ -101,9 +140,8 @@ def build_loss(config, device):
                 err = err * step_decay[:, None, None, None]
 
             per_var = err.mean(dim=(0, 1, 3, 4))
-            scalar = per_var.mean()
 
-            return scalar, per_var.detach()
+            return {"data": per_var / num_prognostic}, per_var.detach()
 
     return criterion, log_vars
 
