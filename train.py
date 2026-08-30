@@ -13,7 +13,9 @@ import wandb
 
 import checkpointing as ckpt
 from lr_scheduler import build_scheduler
-from dataloader import get_train_val_dataloaders, build_bound_params
+from dataloader import (get_train_val_dataloaders, build_bound_params,
+                        format_variable_summary, short_var_name,
+                        VAR_NAME_W)
 from input_data import load_input_data
 from config_utils import (
     load_yaml_config,
@@ -584,6 +586,9 @@ class trainer:
                 if ismain():
                     print(f"Fine-tuning disabled: checkpoint not found.")
 
+        # Written on the first run, reused by every later one -- and by
+        # inference, which fails rather than recompute on the test slice.
+        stats_path = f"{config['inputdir']}/normalization_stats.npz"
         self.train_dataloader, self.val_dataloader = get_train_val_dataloaders(
             config["batch_size"],
             data_array,
@@ -601,7 +606,7 @@ class trainer:
             dates=bundle.dates,
             history_size=self.history_size,
             masks=self.masks.to("cpu"),
-            stats_path=f"{config['inputdir']}/normalization_stats.npz",  # save stats to file so that they can be reused in following runs
+            stats_path=stats_path,
         )
         # Physical-bound clip constants. Built before the summary table so the
         # bounds can be a column in it. See dataloader.build_bound_params.
@@ -615,19 +620,9 @@ class trainer:
             elapsed = timeit.default_timer() - tr_start
             print(f"Creating dataloaders takes {elapsed:.3f}s.")
             if print_summary:
-                ds = self.train_dataloader.dataset
-                bar = "=" * 86
-                print(bar)
-                print("Variable             Center        Scale        Nonzeromin"
-                      "    Physical bounds")
-                print(bar)
-                for i, var in enumerate(config["in_variables"]):
-                    print(
-                        "%-16.16s    %10.3e    %10.3e    %10.3e    %s"
-                        % (var, ds.centers[i], ds.scales[i], ds.nonzeromins[i],
-                           self._bounds.describe(i))
-                    )
-                print(bar)
+                print(format_variable_summary(
+                    config, self.train_dataloader.dataset, self._bounds,
+                    stats_path=stats_path))
         self.print_rate = max(
             1, len(self.train_dataloader) // 4
         )  # frequency of printing the details

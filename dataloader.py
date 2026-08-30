@@ -725,6 +725,58 @@ def _check_data_respects_bounds(ds, variables, lows, highs, num_prognostic):
         )
 
 
+VAR_NAME_W = 16
+
+
+def short_var_name(name):
+    """Short form of a variable name, shared by every table we print.
+
+    The 24-hour suffix goes first, then a plain cut. Stripping the suffix is
+    what keeps the cut informative: ``river_discharge_in_the_last_24_hours``
+    truncated alone is ``river_discharge_``, all prefix and no variable.
+    """
+    return name.replace("_in_the_last_24_hours", "")[:VAR_NAME_W]
+
+
+def format_variable_summary(config, ds, bounds, stats_path=None):
+    """One row per input variable: its role, its transform, and the constants.
+
+    The normalization actually in force -- the only record of which constants a
+    set of predictions used, so training and inference both print it from here
+    rather than keeping separate copies.
+
+    ``ds`` supplies the constants and the transform it applied; ``bounds`` the
+    clip constants (``build_bound_params``).
+    """
+    variables = config["variables"]          # same order as `in_variables`
+    norms = ds.custom_norm or ["std"] * len(variables)  # empty means std
+
+    cols = [("role", -10), ("norm", -6), ("center", 11),
+            ("scale", 11), ("nonzeromin", 11)]
+    head = ("  %-*s " % (VAR_NAME_W, "variable")
+            + " ".join("%*s" % (w, t) for t, w in cols)
+            + "  physical bounds")
+    rule = ("  " + "─" * VAR_NAME_W + " "
+            + " ".join("─" * abs(w) for _, w in cols)
+            + "  " + "─" * 15)
+    # One format string for the rows, from the same `cols` as the header:
+    # hardcoding it a second time is how the two drift apart.
+    row_fmt = "  %-{}s {}  %s".format(
+        VAR_NAME_W, " ".join("%{}{}".format(w, "s" if w < 0 else ".3e")
+                             for _, w in cols))
+
+    lines = [head, rule]
+    for i, var in enumerate(variables):
+        lines.append(row_fmt % (
+            short_var_name(var["name"]), var["role"], norms[i],
+            ds.centers[i], ds.scales[i], ds.nonzeromins[i],
+            bounds.describe(i)))
+    lines.append(rule)
+    if stats_path:
+        lines.append("  stats source: %s" % stats_path)
+    return "\n".join(lines)
+
+
 class GriddedDataset(Dataset):
     """Dataset over a list of per-variable ``(T, H, W)`` arrays.
 

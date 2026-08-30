@@ -158,6 +158,16 @@ Role-aware patch embedding keeps prognostic / forcing / static branches separate
 - DataLoaders default to `num_workers=2, prefetch_factor=1, persistent_workers=True`; both are configurable via the builder parameters
 - Inference fail-fast: `get_test_dataloader` requires `stats_path` to exist with a matching `variables` list; mismatch raises rather than silently recomputing on the test slice. Pass `stats_path=None` to opt into recompute (debug-only)
 - Main bottleneck is per-channel normalization in `_custom_normalize()` — runs in worker processes
+- **`format_variable_summary(config, ds, bounds, stats_path)`** renders the
+  startup table — role, norm, center, scale, nonzeromin, physical bounds, one
+  row per input variable — and `train.py` and `inference.py` both print it. It
+  is the only record of which normalization a set of predictions used, so both
+  sides must show the same table; `stats_path` names the `.npz` the constants
+  came from. Role and name come from `config["variables"]` (canonical order, so
+  index `i` is `in_variables[i]`), the transform from `ds.custom_norm`, which is
+  what actually normalized the data — empty there means std for every channel,
+  not `na`. `short_var_name` / `VAR_NAME_W` live here too, shared with train.py's
+  epoch table
 
 ### Normalization (dataloader.py)
 Per-variable transform specified by `custom_norm` list in config:

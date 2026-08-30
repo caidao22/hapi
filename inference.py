@@ -84,7 +84,8 @@ def _load_glofas_forecasts(glofas_dir, lat, lon):
     return base_dates, forecasts
 
 # from swin_transformer_v2 import SwinTransformerV2
-from dataloader import get_test_dataloader, build_bound_params
+from dataloader import (get_test_dataloader, build_bound_params,
+                        format_variable_summary)
 from input_data import load_input_data
 from models.swin_transformer_v2 import SwinTransformerV2
 from loss import build_loss
@@ -128,6 +129,9 @@ class inference(trainer):
         # set up normalization method for each variable
         custom_norm = config.get("custom_norm") or []
         self.history_size = config.get("history_size", 2)
+        # Must exist and match: get_test_dataloader raises rather than
+        # recompute the moments on the test slice.
+        stats_path = f"{config['inputdir']}/normalization_stats.npz"
         self.test_dataloader = get_test_dataloader(
             config["batch_size"],
             data_array,
@@ -143,7 +147,7 @@ class inference(trainer):
                 "inference_dt", 1
             ),  # 3 corresponds to 6hr interval for 2-hourly data; 1 corresponds to 24hr interval for daily data
             dates=date,
-            stats_path=f"{config['inputdir']}/normalization_stats.npz",
+            stats_path=stats_path,
             variables=bundle.variables,
             num_workers=0,
         )
@@ -153,11 +157,7 @@ class inference(trainer):
             "to ",
             self.test_dataloader.dataset.dates[-1].astype("datetime64[h]"),
         )
-        # Record the normalization actually in force. train.py prints this at
-        # startup; without the same record on the inference side there is no
-        # way to tell after the fact which stats a set of predictions used, so
-        # a rewritten stats cache changes results with nothing in the log.
-        # Physical-bound clip constants. Built before the table below so the
+        # Physical-bound clip constants. Built before the summary table so the
         # bounds can be a column in it. See dataloader.build_bound_params.
         self._bounds = build_bound_params(
             self.test_dataloader.dataset,
@@ -165,22 +165,13 @@ class inference(trainer):
             self.device,
             config["variables"],
         )
-        _ds = self.test_dataloader.dataset
-        print("======================================================================================")
-        print("Variable             Center        Scale        Nonzeromins   Physical bounds")
-        print("======================================================================================")
-        for i, var in enumerate(config["in_variables"]):
-            bnd = self._bounds.describe(i)
-            print(
-                "%-16.16s    %10.3e    %10.3e    %10.3e   %s"
-                % (var, _ds.centers[i], _ds.scales[i], _ds.nonzeromins[i], bnd)
-            )
-        print("======================================================================================")
-        print(f"stats source: {config['inputdir']}/normalization_stats.npz")
+        print(format_variable_summary(
+            config, self.test_dataloader.dataset, self._bounds,
+            stats_path=stats_path))
+        # Only `loss_params` is used here -- `restore_checkpoint` loads the
+        # learned log-variances into it. Nothing on this path calls the
+        # criterion; `evaluate()` scores in physical units.
         self.criterion, self.loss_params = build_loss(config, self.device)
-        # validation metric (weighted MSE) — prognostic variables only
-        pw = config.get("prior_weights")
-        self._val_weight = torch.tensor(pw, device=self.device) if pw else torch.ones(self.num_prognostic, device=self.device)
         # Optional precipitation-perturbation sensitivity study. Emulates imperfect
         # NWP forcing at leads >= 2 by perturbing the precipitation field injected at
         # each fed-back rollout step; the lead-1 forcing (already in the input window)
