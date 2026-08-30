@@ -638,6 +638,21 @@ class trainer:
             "freeze_log_vars", config.get("fine_tune", False)
         ):
             self.loss_params.requires_grad_(False)
+        # DDP's reducer covers only what the wrapped *model* owns; the
+        # log-variances are not module parameters, so their gradient arrives
+        # unreduced. Registering them on the model would let the existing
+        # buckets carry it, but would also move them into `model_state` and past
+        # the remapping that handles `loss_params` by prognostic name.
+        # Unreduced, each rank steps them on its own shard: W-fold gradient
+        # noise, and a `1/σ²` column and checkpoint holding rank 0's copy alone.
+        #
+        # Gated on config, never on tensor state -- a collective that some ranks
+        # skip is a hang.
+        self._reduce_loss_grad = (
+            self.conn.isdistributed
+            and self.loss_params is not None
+            and self.loss_params.requires_grad
+        )
         # Optional Binned Spectral Power loss for fine-tuning (arXiv:2502.00472).
         # Mask is applied in physical space before the FFT so the spectrum
         # reflects the in-domain field.
@@ -1224,6 +1239,10 @@ class trainer:
             # recomputes activations under the same dtype context as forward
             loss.backward()
             amp_ctx.__exit__(None, None, None)
+            if self._reduce_loss_grad:
+                # AVG, matching what DDP hands the model: shards are padded to
+                # equal size, so the mean over ranks is the full-batch gradient.
+                dist.all_reduce(self.loss_params.grad, op=dist.ReduceOp.AVG)
             self.optimizer.step()
             tr_loss_sum += loss.detach()
             tr_loss_count += 1

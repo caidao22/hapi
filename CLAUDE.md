@@ -102,6 +102,17 @@ Role-aware patch embedding keeps prognostic / forcing / static branches separate
 - Loss accumulated on GPU via `loss.detach()` (no per-step `loss.item()` sync barrier), single `.item()` at epoch end
 - Epoch timer shows wall-clock time (includes data loading); `--gpu_prof` adds CUDA event-based GPU compute time
 - Two optimizer param groups: model params (with LR schedule) and uncertainty log-vars (fixed LR). When `fine_tune: true`, uncertainty log-vars are frozen (`requires_grad=False`) so the model is forced to reduce multi-step rollout error rather than re-weighting losses to absorb it
+- **`loss_params.grad` is all-reduced by hand (`AVG`) before `optimizer.step()`.**
+  DDP's reducer covers only parameters the wrapped **model** owns; the
+  log-variances live on the trainer and reach the optimizer as their own param
+  group, so their gradient arrives unreduced. Registering them on the model
+  would let the existing buckets carry it, but would also move them into
+  `model_state` and past the remapping that handles `loss_params` by prognostic
+  name. Unreduced they diffuse rather than drift — same init, same objective on
+  every rank — but carry W-fold gradient noise, and the `1/σ²` column and the
+  checkpoint would then hold rank 0's copy alone next to a `reg` addend that is
+  everyone's mean. Gated on `self._reduce_loss_grad`, computed once from config:
+  a collective gated on tensor state (`grad is not None`) is a hang
 - Learning rates scaled by `sqrt(batch_size * world_size)` (square-root scaling for AdamW)
 - **`checkpointing.py`** owns the on-disk layout: naming, symlinks, retention,
   legacy adoption, and the `metrics.csv` journal. Plain module functions taking
