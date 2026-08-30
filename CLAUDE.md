@@ -255,6 +255,15 @@ Model params nested under `parameters`: `model`, `patch_size`, `embed_dim`, `win
 - Role-aware patch embed: supports add / remove / reorder / role reclassification across prognostic / forcing / static.
 - Output head and learned loss params are remapped by prognostic variable name.
 - If a variable becomes prognostic but was not prognostic in the old checkpoint, its output head is initialized from the old prognostic average.
+- The above is the **migration** path (`fine_tune` / `hot_start` with
+  `pretraindir`, loaded `modelonly`). A **resume** cannot remap — it reuses the
+  saved optimizer state and copies `loss_params` by position — so it compares the
+  checkpoint's recorded schema against the config and raises on a mismatch.
+  Shapes cannot stand in for that check: swapping two same-role variables
+  permutes channels while every tensor keeps its size, so `strict=True` loads
+  clean with every input channel, output head and log-variance bound to the
+  wrong variable. A checkpoint predating schema metadata says so on the console
+  and resumes unchecked.
 
 ## Hyperparameter Sweep (train_sweep.py)
 

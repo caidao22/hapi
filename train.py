@@ -51,6 +51,54 @@ def _schema_metadata(config):
     }
 
 
+def _check_resume_schema(state, config, modelfile):
+    """Raise unless ``state`` was written under ``config``'s variable schema.
+
+    Resume path only. A migration (``modelonly=True``) remaps the checkpoint;
+    a resume reuses the saved optimizer state and copies ``loss_params`` by
+    position, so a mismatch is an error here, not a conversion.
+
+    Shapes cannot stand in for this: swapping two same-role variables permutes
+    channels while leaving every tensor the same size, so ``strict=True`` loads
+    clean with each input channel, output head and log-variance bound to the
+    wrong variable.
+
+    A checkpoint with no schema metadata cannot be checked, and says so --
+    ``_required_schema_metadata(fallback_config=...)`` would answer with the
+    current config, making this a no-op on old files.
+    """
+    missing = [
+        field for field in ("in_variables", "num_prognostic", "num_static") if field not in state
+    ]
+    if missing:
+        if ismain():
+            print(
+                "  [schema] %s predates schema metadata (no %s); resuming "
+                "without a variable-schema check"
+                % (os.path.basename(modelfile), ", ".join(missing))
+            )
+        return
+    old, new = _required_schema_metadata(state), _schema_metadata(config)
+    if old == new:
+        return
+    lines = [
+        "Checkpoint %s was written under a different variable schema, and a "
+        "resume cannot remap it." % modelfile
+    ]
+    if old["in_variables"] != new["in_variables"]:
+        lines.append("  checkpoint: %s" % ", ".join(old["in_variables"]))
+        lines.append("  config:     %s" % ", ".join(new["in_variables"]))
+    for field in ("num_prognostic", "num_forcing", "num_static"):
+        if old[field] != new[field]:
+            lines.append("  %s: %d -> %d" % (field, old[field], new[field]))
+    lines.append(
+        "To carry these weights into the new schema, load them as a migration "
+        "instead: `fine_tune: true` with `pretraindir` pointing here. To "
+        "resume, restore `variables:` to what the checkpoint was trained with."
+    )
+    raise ValueError("\n".join(lines))
+
+
 def _required_schema_metadata(state, fallback_config=None):
     missing = [
         field for field in ("in_variables", "num_prognostic", "num_static") if field not in state
@@ -1035,12 +1083,15 @@ class trainer:
                 schema_changed = True
                 if ismain():
                     _print_migration_report(report)
-        # Load model and optimizer with strict=True.  Variable schema changes
-        # (add / remove / reclassify) are handled by remap_checkpoint /
-        # remap_role_aware_checkpoint above, which produce a state dict that
-        # already matches the new model's shapes.  Architecture changes
-        # (e.g. Conv2d -> Conv3d, different depths) will raise here —
-        # intentionally, because retraining is required.
+        else:
+            _check_resume_schema(state, self.config, modelfile)
+        # Load model and optimizer with strict=True.  On a migration, variable
+        # schema changes (add / remove / reclassify) have been handled by
+        # remap_checkpoint / remap_role_aware_checkpoint above, which produce a
+        # state dict that already matches the new model's shapes; on a resume
+        # they have been rejected.  Architecture changes (e.g. Conv2d -> Conv3d,
+        # different depths) will raise here — intentionally, because retraining
+        # is required.
         model_to_load = self.model if self.conn.world_size == 1 else self.model.module
         model_to_load.load_state_dict(state["model_state"])
         if not modelonly:
