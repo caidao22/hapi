@@ -406,10 +406,12 @@ def per_cell_nse_f1_combined(pred_4d, tgt, mask, thresholds_list, chunk=32):
         [thr.ravel()[idx] for thr in thresholds_list], axis=0
     )  # (R, n_cells)
 
-    # NSE accumulators
-    sum_g = np.zeros(n_cells, dtype=np.float64)
-    sum_gg = np.zeros(n_cells, dtype=np.float64)
-    n_g_valid = np.zeros(n_cells, dtype=np.int64)
+    # NSE accumulators. Target moments must be accumulated on the same
+    # prediction-target pairs as the squared error. Each lead can have
+    # different missing edge dates, so lead-independent target moments would
+    # give the NSE numerator and denominator different temporal support.
+    sum_g = np.zeros((L, n_cells), dtype=np.float64)
+    sum_gg = np.zeros((L, n_cells), dtype=np.float64)
     sum_d2 = np.zeros((L, n_cells), dtype=np.float64)
     n_pg_valid = np.zeros((L, n_cells), dtype=np.int64)
 
@@ -423,11 +425,6 @@ def per_cell_nse_f1_combined(pred_4d, tgt, mask, thresholds_list, chunk=32):
         # target chunk: (c, n_cells)
         g = tgt[t0:t1].reshape(t1 - t0, H * W)[:, idx]
         g_valid = np.isfinite(g)
-        # target stats for NSE (lead-independent)
-        g64 = np.where(g_valid, g.astype(np.float64), 0.0)
-        n_g_valid += g_valid.sum(axis=0)
-        sum_g += g64.sum(axis=0)
-        sum_gg += (g64 * g64).sum(axis=0)
         # target events: (R, c, n_cells)
         g_ev = (g[None, :, :] >= thr_stack[:, None, :]) & g_valid[None, :, :]
 
@@ -436,6 +433,9 @@ def per_cell_nse_f1_combined(pred_4d, tgt, mask, thresholds_list, chunk=32):
             p_valid = np.isfinite(p)
             both_valid = p_valid & g_valid
             n_pg_valid[li] += both_valid.sum(axis=0)
+            g64 = np.where(both_valid, g.astype(np.float64), 0.0)
+            sum_g[li] += g64.sum(axis=0)
+            sum_gg[li] += (g64 * g64).sum(axis=0)
             # NSE: sum of squared diffs (masked to both_valid)
             d = np.where(both_valid, (p - g).astype(np.float64), 0.0)
             sum_d2[li] += (d * d).sum(axis=0)
@@ -447,13 +447,13 @@ def per_cell_nse_f1_combined(pred_4d, tgt, mask, thresholds_list, chunk=32):
             fn[li] += (~p_ev & g_ev & both_v3).sum(axis=1)
 
     # NSE
-    mean_g = np.divide(sum_g, n_g_valid, out=np.zeros_like(sum_g),
-                       where=n_g_valid > 0)
-    var_g = sum_gg - n_g_valid * mean_g * mean_g
+    mean_g = np.divide(sum_g, n_pg_valid, out=np.zeros_like(sum_g),
+                       where=n_pg_valid > 0)
+    var_g = sum_gg - n_pg_valid * mean_g * mean_g
     nse = np.full((L, n_cells), np.nan, dtype=np.float64)
     for li in range(L):
-        ok = (n_pg_valid[li] >= 30) & (var_g > 1e-9)
-        nse[li, ok] = 1.0 - sum_d2[li, ok] / var_g[ok]
+        ok = (n_pg_valid[li] >= 30) & (var_g[li] > 1e-9)
+        nse[li, ok] = 1.0 - sum_d2[li, ok] / var_g[li, ok]
 
     # F1
     f1 = np.full((L, R, n_cells), np.nan, dtype=np.float64)

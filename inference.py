@@ -551,14 +551,15 @@ class inference(trainer):
 
         ds_dataset = self.test_dataloader.dataset
         for _sp in src_spec.values():
-            _sp["m2"] = _sp["mask"]                            # (H, W)
-            _sp["m4"] = _sp["mask"].unsqueeze(0).unsqueeze(0)  # (1, 1, H, W)
+            _sp["m2"] = _sp["mask"]  # (H, W)
 
         def _accumulate(a, j, pred_phys, tgt_phys, spec):
-            m2, m4 = spec["m2"], spec["m4"]
-            pred_m = pred_phys * m2
-            tgt_m = tgt_phys * m2
-            diff_m = (pred_phys - tgt_phys) * m2
+            m2 = spec["m2"]
+            valid = (m2.unsqueeze(0) & torch.isfinite(pred_phys)
+                     & torch.isfinite(tgt_phys))
+            pred_m = torch.where(valid, pred_phys, 0.0)
+            tgt_m = torch.where(valid, tgt_phys, 0.0)
+            diff_m = pred_m - tgt_m
             a["sum_p"][j] += pred_m.sum(dtype=torch.float64)
             a["sum_t"][j] += tgt_m.sum(dtype=torch.float64)
             a["sum_pp"][j] += (pred_m * pred_m).sum(dtype=torch.float64)
@@ -566,17 +567,18 @@ class inference(trainer):
             a["sum_pt"][j] += (pred_m * tgt_m).sum(dtype=torch.float64)
             a["sum_abs"][j] += diff_m.abs().sum(dtype=torch.float64)
             a["sum_sq"][j] += (diff_m * diff_m).sum(dtype=torch.float64)
-            a["n_cells"][j] += pred_phys.shape[0] * spec["nvalid"]
+            a["n_cells"][j] += valid.sum()
 
             thr = spec["thresholds"]
             if thr is None:      # continuous-only series (non-discharge)
                 return
             pred_ev = pred_phys.unsqueeze(1) >= thr.unsqueeze(0)  # (B, n_rp, H, W)
             tgt_ev = tgt_phys.unsqueeze(1) >= thr.unsqueeze(0)
-            a["tp"][j] += (pred_ev & tgt_ev & m4).sum(dim=(0, 2, 3))
-            a["fp"][j] += (pred_ev & ~tgt_ev & m4).sum(dim=(0, 2, 3))
-            a["fn"][j] += (~pred_ev & tgt_ev & m4).sum(dim=(0, 2, 3))
-            a["tn"][j] += (~pred_ev & ~tgt_ev & m4).sum(dim=(0, 2, 3))
+            valid4 = valid.unsqueeze(1)
+            a["tp"][j] += (pred_ev & tgt_ev & valid4).sum(dim=(0, 2, 3))
+            a["fp"][j] += (pred_ev & ~tgt_ev & valid4).sum(dim=(0, 2, 3))
+            a["fn"][j] += (~pred_ev & tgt_ev & valid4).sum(dim=(0, 2, 3))
+            a["tn"][j] += (~pred_ev & ~tgt_ev & valid4).sum(dim=(0, 2, 3))
 
         # Per-day arrays (rank-local, moved to CPU per batch to bound GPU mem).
         # daily[s]["idx"]  : list of (n_local,) int64 dataset indices (valid date)
