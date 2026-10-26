@@ -16,7 +16,9 @@ __pycache__/
 # Experiment tracking and scheduler output
 wandb/
 job_logs*/
-sf-*.o*
+# Batch scheduler stdout/stderr: <jobname>.o<jobid> / .e<jobid>, any job name
+*.o[0-9]*
+*.e[0-9]*
 *.log
 
 # Generated model/data/output artifacts
@@ -30,3 +32,18 @@ sf-*.o*
 *.pth
 *.ckpt
 *.zarr/
+
+# Model checkpoints: *.pth does not match *.pth.tar (globs anchor to end-of-name)
+*.pth.tar
+ckpt_*.pth.tar
+
+# Dated backup copies, e.g. foo.nc.june05 — *.nc does not match these
+*.nc.*
+
+# Downloaded / bulk input data (GloFAS GRIB, CDS archives)
+*.grib
+*.zip
+
+# Run output directories named by the outdir: convention in config/
+/conus_5km_24hr_dt1_*/
+sweep_workspace/
