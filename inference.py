@@ -10,7 +10,7 @@ import xarray as xr
 from config_utils import load_yaml_config, normalize_variable_config, parse_test_range, validate_variable_config
 
 DEFAULT_RETURN_PERIODS = (1.5, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0)
-DEFAULT_GLOFAS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "glofas_forcast")
+DEFAULT_GLOFAS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "glofas_forecast")
 GLOFAS_LEADS_H = (24, 48, 72)
 
 
@@ -19,7 +19,7 @@ def _load_glofas_forecasts(glofas_dir, lat, lon):
     ``GLOFAS_LEADS_H`` and snap them to the model grid.
 
     Files are named ``glofas_forecast_{YYYYMM}_lt{24|48|72}.grib`` (see
-    ``glofas_forcast/download_glofas_forecast.py``). Each file holds one
+    ``glofas_forecast/download_glofas_forecast.py``). Each file holds one
     calendar month of init dates at one lead. Returns ``(init_dates,
     forecasts)`` where ``init_dates`` is ``(T_init,) datetime64[ns]`` and
     ``forecasts`` is ``(T_init, len(GLOFAS_LEADS_H), H, W) float32`` in m^3/s.
