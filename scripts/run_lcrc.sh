@@ -2,6 +2,12 @@
 #PBS -N hapi
 #PBS -A generative_hydrology
 #PBS -l select=2:ngpus=8
+# Explicit, though the site default is already scatter:excl. Placement is what
+# decides whether the two chunks land on two nodes (16 ranks, ~44 epoch/h) or
+# one (8 ranks, ~15 epoch/h) -- the launcher derives nnodes from the nodefile,
+# so packing silently halves throughput for the same GPU charge. Pinned here so
+# a change to the site default cannot quietly do that.
+#PBS -l place=scatter
 #PBS -j oe
 #PBS -l walltime=4:00:00
 #PBS -q backfill
