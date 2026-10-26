@@ -29,10 +29,10 @@ Key features:
 ├── models/
 │   └── swin_transformer_v2.py   # Swin Transformer V2 model
 ├── config/                  # YAML configuration files
-├── scripts/                 # PBS/job submission scripts
+├── scripts/                 # Job submission examples
 ├── notebooks/               # Jupyter notebooks for analysis and case studies
 ├── environments/            # Conda environment files
-└── data/                    # Auxiliary data (flood thresholds, etc.)
+└── data/                    # Preprocessing scripts (masks, flood thresholds)
 ```
 
 ## Installation
@@ -42,10 +42,8 @@ Key features:
 git clone <repo-url>
 cd hapi
 
-# Create environment (option A: pip)
-python -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+# Create environment (option A: uv, reproduces the locked versions)
+uv sync
 
 # Create environment (option B: conda)
 conda env create -f environments/env_cuda11_8.yml
@@ -54,9 +52,9 @@ conda env create -f environments/env_cuda11_8.yml
 ### Requirements
 
 - Python 3.11+
-- PyTorch 2.5+
+- PyTorch 2.10, pinned in `pyproject.toml` (`torch_compile` is on by default and requires it; 2.13 fails)
 - CUDA-capable GPU(s)
-- See `requirements.txt` for full dependencies
+- See `pyproject.toml` for the full dependency set; `uv.lock` pins exact versions
 
 ## Configuration
 
@@ -156,13 +154,13 @@ This works for both:
 ### Single-GPU Training
 
 ```bash
-python train.py --yaml_config config/singlestep_5km_24hr_12var.yaml
+python train.py --yaml_config config/conus_5km_24hr_12var_small.yaml
 ```
 
 ### Multi-GPU Training (single node)
 
 ```bash
-torchrun --nproc_per_node=8 train.py --yaml_config config/singlestep_5km_24hr_12var.yaml
+torchrun --nproc_per_node=8 train.py --yaml_config config/conus_5km_24hr_12var_small.yaml
 ```
 
 ### Multi-Node Training
@@ -170,10 +168,15 @@ torchrun --nproc_per_node=8 train.py --yaml_config config/singlestep_5km_24hr_12
 ```bash
 torchrun --nnodes=2 --nproc_per_node=8 \
     --rdzv-id=$JOB_ID --rdzv-backend=c10d --rdzv-endpoint=$MASTER_NODE \
-    train.py --yaml_config config/singlestep_5km_24hr_12var.yaml
+    train.py --yaml_config config/conus_5km_24hr_12var_small.yaml
 ```
 
-See `scripts/run_lcrc.sh` for a PBS job submission example.
+Any launcher must export `HAPI_OPTIMIZE_DDP=0` — at any node count — when
+`torch_compile` is on; DDPOptimizer's graph split crashes inductor's
+partitioner. `scripts/run_multigpu.sh` is a minimal batch-scheduler example;
+`scripts/run_lcrc.sh` is the PBS job script used for the runs in this repo.
+It picks a config by `VARIANT`, derives the node count from the PBS
+nodefile, and exports that variable before launching `torchrun`.
 
 ### Inference
 

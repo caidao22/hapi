@@ -11,29 +11,29 @@ Hapi: a Swin Transformer V2 model for gridded hydrological forecasting. The curr
 ### Training
 ```bash
 # Single GPU
-python train.py --yaml_config config/singlestep_5km_24hr_12var_small.yaml
+python train.py --yaml_config config/conus_5km_24hr_12var_small.yaml
 
 # Multi-GPU (single node, 8 GPUs)
-torchrun --nproc_per_node=8 train.py --yaml_config config/singlestep_5km_24hr_12var.yaml
+torchrun --nproc_per_node=8 train.py --yaml_config config/conus_5km_24hr_12var_large.yaml
 
 # PBS cluster submission (unified script, pass VARIANT)
 qsub -v VARIANT=small scripts/run_lcrc.sh
 qsub -v VARIANT=small_multistepfinetune scripts/run_lcrc.sh
-qsub -l select=1:ngpus=8:vnode=gpu5 -v VARIANT=large scripts/run_lcrc.sh
+qsub -l select=1:ngpus=8 -v VARIANT=large scripts/run_lcrc.sh
 
 # Memory profiling
-python train.py --yaml_config config/singlestep_5km_24hr_12var_small.yaml --mem_prof
+python train.py --yaml_config config/conus_5km_24hr_12var_small.yaml --mem_prof
 
 # GPU time profiling (per-epoch CUDA event timing)
-python train.py --yaml_config config/singlestep_5km_24hr_12var_small.yaml --gpu_prof
+python train.py --yaml_config config/conus_5km_24hr_12var_small.yaml --gpu_prof
 ```
 
 ### Hyperparameter Sweep
 ```bash
 python train_sweep.py --create_sweep                    # create wandb sweep
 python train_sweep.py --sweep_id XXXX --gpu 0            # run single agent
-qsub scripts/run_lcrc_sweep.sh                           # run 8 agents on PBS
-SWEEP_ID=abc123 qsub scripts/run_lcrc_sweep.sh           # resume existing sweep
+qsub scripts/run_lcrc_sweep.sh                          # one agent per GPU on PBS
+SWEEP_ID=abc123 qsub scripts/run_lcrc_sweep.sh          # resume an existing sweep
 ```
 
 ### Inference
@@ -378,12 +378,12 @@ Model params nested under `parameters`: `model`, `patch_size`, `embed_dim`, `win
 
 ### Sweep Config Gotchas
 - `batch_size` must come from the YAML config, not be hardcoded in `train_sweep.py` — previously `config["batch_size"] = 12` was overriding the config's `batch_size: 8`, causing widespread OOM for `patch_size=2` models
-- The sweep script uses `singlestep_5km_24hr_12var_small_newnorm.yaml`, not the default config
+- The sweep script uses `config/singlestep_5km_24hr_12var_sweep.yaml`, not the default config
 - The OOM handler must NOT log `val_discharge_rmse: float("inf")` — this overwrites real metrics that were already logged during partial training. Only log `{"oom": True}`
 
 ### Reading Sweep Logs
 - Per-GPU logs: `job_logs_sweep/<JOBID>/<node>_gpu<N>.log`
-- Older sweeps (before per-GPU logging) have interleaved output in `job_logs_sweep/<JOBID>.gpumgt1.OU`
+- Older sweeps (before per-GPU logging) have interleaved output in the scheduler's own stdout file, `job_logs_sweep/<JOBID>.<server>.OU`
 - To find runs with real results: look for `val_discharge_rmse` values that are not `inf`
 - "Run stopped by wandb early termination" = normal hyperband behavior, not an error
 - "`agent exited (<code>), restarting...`" = OOM recovery working correctly
