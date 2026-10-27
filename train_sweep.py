@@ -65,10 +65,9 @@ else:
     config = load_yaml_config(args.yaml_config)
     config = normalize_variable_config(config)
     config = validate_variable_config(config)
-    config["inputdir"] = "/lcrc/project/generative_hydrology/hongzh/5km_small"
-    config["outdir"] = "./sweep_workspace"
-    config["file_label"] = "202302-202304"
-    # Use batch_size from config (default 8); 12 causes OOM for patch_size=2
+    # inputdir, file_label, outdir and batch_size all come from the YAML
+    # config. Hardcoding batch_size=12 here once shadowed the config's 6 and
+    # caused widespread OOM at patch_size=2.
     config["hot_start"] = False
     config["save_checkpoint"] = False
     config["wandblogger"] = True
