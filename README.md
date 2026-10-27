@@ -56,6 +56,16 @@ conda env create -f environments/env_cuda11_8.yml
 - CUDA-capable GPU(s)
 - See `pyproject.toml` for the full dependency set; `uv.lock` pins exact versions
 
+## Tests
+
+```bash
+python -m unittest discover -s tests -t .
+```
+
+The suite is plain `unittest`, so there is no test dependency to install. It
+builds its own fixtures in temporary directories: no GPU, no checkpoints and
+no input data are needed, and it finishes in about a second.
+
 ## Configuration
 
 Training is configured via YAML files in `config/`. The preferred format is the metadata-first `variables:` schema:

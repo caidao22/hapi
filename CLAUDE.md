@@ -55,6 +55,15 @@ wrote the same fields in *normalized* space (discharge as `log1p`, max ~11.3
 rather than ~82,158 m³/s) with no attribute recording the transform, so any
 metric derived from its NetCDF was silently incomparable with the tables.
 
+### Tests
+
+```bash
+python -m unittest discover -s tests -t .
+```
+
+Plain `unittest`, no GPU and no data: every fixture is built in a tmpdir, so
+the suite is runnable anywhere and finishes in about a second.
+
 ## Architecture Overview
 
 ### Data Flow
