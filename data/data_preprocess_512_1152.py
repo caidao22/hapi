@@ -1,6 +1,10 @@
 # Example usage:
-#   python3 data/data_preprocess_512_1152.py
+#   python3 data/data_preprocess_512_1152.py --data_root /path/to/processed \
+#       --era5_dir /path/to/COPERNICUS_DATA --lis_dir /path/to/LIS
 #   python3 data/data_preprocess_512_1152.py --date_range 202302-202304 --output_dir 5km_small
+#
+# --data_root, --era5_dir and --lis_dir fall back to the HAPI_DATA_ROOT,
+# HAPI_ERA5_DIR and HAPI_LIS_DIR environment variables.
 
 import numpy as np
 import xarray as xr
@@ -15,7 +19,13 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--date_range", type=str, default="2005-2024",
                     help="Date range: YYYY-YYYY (e.g. 2023-2024) or YYYYMM-YYYYMM (e.g. 202301-202305)")
 parser.add_argument("--output_dir", type=str, default="5km",
-                    help="Subdirectory name under /lcrc/project/generative_hydrology/hongzh/")
+                    help="Subdirectory name under --data_root")
+parser.add_argument("--data_root", type=str, default=os.environ.get("HAPI_DATA_ROOT"),
+                    help="Root for processed output (env: HAPI_DATA_ROOT)")
+parser.add_argument("--era5_dir", type=str, default=os.environ.get("HAPI_ERA5_DIR"),
+                    help="ERA5 GRIB root, laid out as <var>/<var>_<year>.grib (env: HAPI_ERA5_DIR)")
+parser.add_argument("--lis_dir", type=str, default=os.environ.get("HAPI_LIS_DIR"),
+                    help="LIS/GloFAS GRIB root, laid out as <var>/<var>_<year>.grib (env: HAPI_LIS_DIR)")
 parser.add_argument(
     "--era5_variables",
     nargs="*",
@@ -56,6 +66,9 @@ parser.add_argument(
     help="Number of parallel streamflow worker processes. Defaults to one per selected variable.",
 )
 args = parser.parse_args()
+for _flag, _env in (("data_root", "HAPI_DATA_ROOT"), ("era5_dir", "HAPI_ERA5_DIR"), ("lis_dir", "HAPI_LIS_DIR")):
+    if not getattr(args, _flag):
+        parser.error(f"--{_flag} is required (or set {_env})")
 
 # Parse date range — supports YYYY-YYYY or YYYYMM-YYYYMM
 date_start_str, date_end_str = args.date_range.split("-")
@@ -157,7 +170,7 @@ def apply_physical_bounds(varname, data):
         print(f"[{varname}] already within [{lo}, {hi}]; no clamp applied", flush=True)
     return np.clip(data, lo, hi, out=data)
 
-folder_path = f"/lcrc/project/generative_hydrology/hongzh/{args.output_dir}/"
+folder_path = os.path.join(args.data_root, args.output_dir)
 if not os.path.exists(folder_path):
     os.makedirs(folder_path)
 #####################
@@ -247,7 +260,7 @@ def process_era5_variable(varname):
             t0 = time.time()
             print(f"[{varname}] loading year {year} ({yi+1}/{len(years_list)})...", flush=True)
             ds1 = xr.load_dataset(
-                f"/lcrc/project/generative_hydrology/flood_model/data/COPERNICUS_DATA/{varname}/{varname}_{year}.grib",
+                f"{args.era5_dir}/{varname}/{varname}_{year}.grib",
                 engine="cfgrib",
                 decode_timedelta=True,
             )
@@ -333,7 +346,7 @@ def process_meta(varname):
     for yi, year in enumerate(years_list):
         print(f"[meta] loading year {year} ({yi+1}/{len(years_list)})...", flush=True)
         ds1 = xr.open_dataset(
-            f"/lcrc/project/generative_hydrology/flood_model/data/COPERNICUS_DATA/{varname}/{varname}_{year}.grib",
+            f"{args.era5_dir}/{varname}/{varname}_{year}.grib",
             engine="cfgrib",
             decode_timedelta=True,
         )
@@ -403,7 +416,7 @@ def process_streamflow_variable(varname):
         t0 = time.time()
         print(f"[{varname}] loading year {year} ({yi+1}/{len(years_list)})...", flush=True)
         ds1 = xr.load_dataset(
-            f"/lcrc/project/generative_hydrology/flood_model/data/LIS/{varname}/{varname}_{year}.grib",
+            f"{args.lis_dir}/{varname}/{varname}_{year}.grib",
             engine="cfgrib",
             decode_timedelta=False,
         )
@@ -441,12 +454,12 @@ if __name__ == "__main__":
     era5_variables = resolve_variables(
         args.era5_variables,
         DEFAULT_ERA5_VARIABLES,
-        "/lcrc/project/generative_hydrology/flood_model/data/COPERNICUS_DATA",
+        args.era5_dir,
     )
     streamflow_variables = resolve_variables(
         args.streamflow_variables,
         DEFAULT_STREAMFLOW_VARIABLES,
-        "/lcrc/project/generative_hydrology/flood_model/data/LIS",
+        args.lis_dir,
     )
     if not args.skip_dem:
         process_dem()

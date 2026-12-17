@@ -1,4 +1,5 @@
 import argparse
+import os
 from pathlib import Path
 
 import numpy as np
@@ -84,16 +85,23 @@ def process_threshold_file(
 def main():
     parser = argparse.ArgumentParser(description="Prepare GloFAS flood thresholds by exact grid selection or regridding.")
     parser.add_argument("--input-dir", type=Path, default=Path("data"))
+    # Both default to $HAPI_DATA_ROOT/conus_5km when the variable is set.
+    data_root = os.environ.get("HAPI_DATA_ROOT")
+    default_dir = Path(data_root) / "conus_5km" if data_root else None
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path("/lcrc/project/generative_hydrology/hongzh/conus_5km"),
+        default=default_dir,
+        required=default_dir is None,
+        help="Output directory (default: $HAPI_DATA_ROOT/conus_5km)",
     )
     parser.add_argument("--mode", choices=["exact", "regrid"], default="exact")
     parser.add_argument(
         "--metadata-dir",
         type=Path,
-        default=Path("/lcrc/project/generative_hydrology/hongzh/conus_5km"),
+        default=default_dir,
+        required=default_dir is None,
+        help="Directory holding lat/lon grid .npy files (default: $HAPI_DATA_ROOT/conus_5km)",
     )
     parser.add_argument("--step-interval-tag", default="24hr")
     parser.add_argument("--date-range", default="2005-2024")

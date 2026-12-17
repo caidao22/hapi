@@ -11,6 +11,9 @@ cd $PBS_O_WORKDIR
 
 NUM_GPUS=8
 CONFIG="./config/singlestep_5km_24hr_12var_sweep.yaml"
+# The history sweep uses the 1-year set, not the YAML's 3-month inputdir.
+INPUTDIR="/lcrc/project/generative_hydrology/hongzh/5km_1yr"
+FILE_LABEL="2023-2023"
 
 # Resume an existing sweep by setting SWEEP_ID before submitting, e.g.:
 #   SWEEP_ID=abc123 qsub scripts/run_lcrc_sweep_history.sh
@@ -35,7 +38,7 @@ launch_agents_on_node() {
         ssh "$NODE" "cd $PBS_O_WORKDIR && \
             while true; do
                 echo \"\$(date): Launching agent on $NODE GPU $GPU\"
-                python train_sweep_history.py --yaml_config $CONFIG --sweep_id $SWEEP_ID --gpu $GPU
+                python train_sweep_history.py --yaml_config $CONFIG --inputdir $INPUTDIR --file_label $FILE_LABEL --sweep_id $SWEEP_ID --gpu $GPU
                 EXIT_CODE=\$?
                 if [ \$EXIT_CODE -eq 0 ]; then
                     echo \"\$(date): $NODE GPU $GPU agent finished normally.\"

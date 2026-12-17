@@ -17,6 +17,8 @@ parser.add_argument(
 parser.add_argument("--gpu", type=int, default=0, help="GPU device index")
 parser.add_argument("--create_sweep", action="store_true", help="Create sweep and print ID, then exit")
 parser.add_argument("--sweep_id", type=str, default=None, help="Existing sweep ID to join")
+parser.add_argument("--inputdir", type=str, default=None, help="Override the YAML inputdir")
+parser.add_argument("--file_label", type=str, default=None, help="Override the YAML file_label")
 args = parser.parse_args()
 
 WANDB_PROJECT = "hapi-history-sweep"
@@ -63,9 +65,11 @@ else:
     base_config = load_yaml_config(args.yaml_config)
     base_config = normalize_variable_config(base_config)
     base_config = validate_variable_config(base_config)
-    base_config["inputdir"] = "/lcrc/project/generative_hydrology/hongzh/5km_1yr"
+    if args.inputdir:
+        base_config["inputdir"] = args.inputdir
+    if args.file_label:
+        base_config["file_label"] = args.file_label
     base_config["outdir"] = "./sweep_workspace_history"
-    base_config["file_label"] = "2023-2023"
     base_config["hot_start"] = False
     base_config["save_checkpoint"] = False
     base_config["wandblogger"] = True

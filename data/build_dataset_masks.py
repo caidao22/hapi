@@ -8,7 +8,7 @@ runtime and pick the rows they need; neither writes it.
 
 Run once after the per-variable ``.npy`` files are (re)generated:
 
-    python data/build_dataset_masks.py --inputdir /lcrc/.../conus_5km
+    python data/build_dataset_masks.py --inputdir /path/to/conus_5km
 
 The script discovers variables by globbing ``*.npy`` in ``inputdir``, skipping
 the coordinate files (``date_*``, ``lat_*``, ``lon_*``). Variable role
