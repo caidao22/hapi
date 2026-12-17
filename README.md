@@ -1,279 +1,277 @@
+<div align="center">
+
 # Hapi
 
-A Swin Transformer V2 model for gridded hydrological forecasting. The current codebase supports metadata-first variable schemas, role-aware inputs (prognostic / forcing / static), role-aware patch embedding, and checkpoint remapping under variable-set evolution.
+**A Swin Transformer V2 model for gridded river discharge and flood forecasting**
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![PyTorch 2.10](https://img.shields.io/badge/PyTorch-2.10-EE4C2C?logo=pytorch&logoColor=white)](https://pytorch.org/)
+![Domain: CONUS 5 km](https://img.shields.io/badge/domain-CONUS%205%20km-2E8B57)
+
+<img src="assets/conus_forecast_demo.png" alt="Hapi 72-hour river discharge forecast over CONUS for 20 to 23 June 2024: initial state, Hapi forecast, reference, and 2-year flood hit/miss map with F1 0.84" width="90%">
+
+<sub>A 72-hour Hapi forecast issued on 20 June 2024 (b) and the reference discharge (c). Panel (d) scores the forecast against 2-year return-level flood exceedances (F1 = 0.84).</sub>
+
+</div>
 
 ## Overview
 
-Hapi adapts the [Swin Transformer V2](https://arxiv.org/abs/2111.09883) architecture for gridded hydrological forecasting. Given a short history of input fields (e.g., river discharge, precipitation, soil moisture, temperature, and static terrain features), the model predicts the next time step for all prognostic variables. Multi-step forecasts are produced by feeding predictions back as inputs autoregressively.
+Hapi forecasts river discharge and related land-surface states over the contiguous United States on a 5 km daily grid. From the previous two days of gridded fields (discharge, soil and snow states, precipitation, evaporation, radiation and temperature) and static terrain, it predicts the next day. Longer forecasts feed each prediction back in as the next input (autoregressive rollout).
 
-Key features:
-- **Metadata-first variable schema**: configs define variables with explicit roles, normalization, and optional per-target loss metadata
-- **Multi-variable**: jointly predicts hydrological and meteorological fields with configurable prognostic / forcing / static splits
-- **Gated attention**: optional gated self-attention mechanism
-- **Role-aware patch embedding**: optional role-aware patch embedding keeps prognostic / forcing / static branches separate before fusion
-- **Flexible loss functions**: weighted MAE/MSE with prior weights, optional learnable uncertainty weighting, or any PyTorch built-in loss
-- **Distributed training**: multi-GPU and multi-node training via PyTorch DDP and `torchrun`
-- **Multi-step fine-tuning**: train single-step, then fine-tune for multi-step rollout
-- **Checkpoint remapping**: baseline and role-aware paths can remap checkpoints when variables are added, removed, reordered, or reclassified
+The backbone is a U-Net-style [Swin Transformer V2](https://arxiv.org/abs/2111.09883) with gated attention and 2D rotary position embeddings.
 
-## Project Structure
+### Features
 
-```
-├── train.py                 # Training loop (single- and multi-step)
-├── inference.py             # Inference and evaluation
-├── loss.py                  # Loss functions (weighted MAE/MSE, uncertainty, perceptual)
-├── dataloader.py            # Dataset and DataLoader utilities
-├── distributed.py           # Distributed training setup (DDP)
-├── lr_scheduler.py          # Learning rate schedulers (cosine, step)
-├── vis.py                   # Visualization utilities
-├── models/
-│   └── swin_transformer_v2.py   # Swin Transformer V2 model
-├── config/                  # YAML configuration files
-├── scripts/                 # Job submission examples
-├── notebooks/               # Jupyter notebooks for analysis and case studies
-├── environments/            # Conda environment files
-└── data/                    # Preprocessing scripts (masks, flood thresholds)
+- Each variable is declared as *prognostic* (predicted and fed back), *forcing* (prescribed input at every step) or *static* (terrain and drainage).
+- The loss is the mean absolute error of the prognostic targets, weighted by learned per-variable scales (a Laplacian form of the uncertainty weighting of Kendall et al., 2018).
+- Models are trained single-step first, then fine-tuned on rollouts of randomized depth.
+- Training runs on multiple GPUs and nodes with PyTorch DDP, `torchrun` and `torch.compile`.
+- Evaluation reports continuous skill metrics and flood-detection scores at GloFAS return levels, alongside persistence and GloFAS baselines.
+
+## Quick start
+
+```bash
+git clone https://github.com/caidao22/hapi.git
+cd hapi
+uv sync                                   # installs the locked environment
+
+python -m unittest discover -s tests -t . # CPU-only, no data needed
+
+# Pretrain (edit inputdir / outdir in the config first)
+python train.py --yaml_config config/conus_5km_24hr_12var_small_v2.yaml
+
+# Evaluate the best checkpoint on the config's test range
+python run_eval.py config/conus_5km_24hr_12var_small_v2.yaml
 ```
 
 ## Installation
 
+Install with [uv](https://docs.astral.sh/uv/), which reproduces the exact versions in `uv.lock`:
+
 ```bash
-# Clone the repository
-git clone <repo-url>
-cd hapi
-
-# Create environment (option A: uv, reproduces the locked versions)
 uv sync
-
-# Create environment (option B: conda)
-conda env create -f environments/env_cuda11_8.yml
 ```
 
-### Requirements
+Requirements:
 
 - Python 3.11+
-- PyTorch 2.10, pinned in `pyproject.toml` (`torch_compile` is on by default and requires it; 2.13 fails)
-- CUDA-capable GPU(s)
-- See `pyproject.toml` for the full dependency set; `uv.lock` pins exact versions
+- PyTorch 2.10 (pinned in `pyproject.toml`). `torch.compile` is on by default, and with PyTorch 2.13.0 the compiled model crashes in the attention kernel; eager mode works. To use another version, set `parameters.torch_compile: false`.
+- One or more CUDA GPUs for training and inference
 
-## Tests
+### Tests
 
 ```bash
 python -m unittest discover -s tests -t .
 ```
 
-The suite is plain `unittest`, so there is no test dependency to install. It
-builds its own fixtures in temporary directories: no GPU, no checkpoints and
-no input data are needed, and it finishes in about a second.
+The tests use plain `unittest`, so there is nothing extra to install. They build their own fixtures in temporary directories and need no GPU, checkpoints or input data.
+
+## Data
+
+Hapi trains on daily fields regridded to a 512 × 1152 grid (about 5 km) over CONUS:
+
+| Role | Variables | Source |
+|---|---|---|
+| Prognostic | River discharge, runoff water equivalent, snow water equivalent, soil wetness index | GloFAS reanalysis |
+| Forcing | Total runoff, precipitation, evaporation, soil water in layer 1, solar radiation, 2 m air temperature | ERA5-Land |
+| Static | Surface elevation, upstream drainage area | DEM; GloFAS v4.0 |
+
+The paper's configs train on 2005 through 2022, validate on 2023 and test on 2024.
+
+### Preparing the dataset
+
+1. Regrid the raw GRIB files into per-variable `.npy` arrays:
+
+   ```bash
+   export HAPI_DATA_ROOT=/path/to/processed   # output root
+   export HAPI_ERA5_DIR=/path/to/ERA5         # <var>/<var>_<year>.grib
+   export HAPI_LIS_DIR=/path/to/LIS           # <var>/<var>_<year>.grib
+
+   python data/data_preprocess_512_1152.py --output_dir conus_5km --date_range 2005-2024
+   ```
+
+   Each path can also be passed as an argument (`--data_root`, `--era5_dir`, `--lis_dir`). The static fields are read from the working directory: `USGS_5KM_DEM.csv` and `uparea_glofas_v4_0.nc`. Skip either with `--skip_dem` or `--skip_uparea`.
+
+2. Build the land mask used by training and inference:
+
+   ```bash
+   python data/build_dataset_masks.py --inputdir $HAPI_DATA_ROOT/conus_5km
+   ```
+
+3. Optionally, add flood thresholds for the flood-detection metrics. These scripts download the GloFAS v4 return levels and cut them to the model grid:
+
+   ```bash
+   python data/download_glofas_flood_thresholds.py   # writes ./glofas_aux_data
+   python data/preprocess_glofas_flood_thresholds.py --input-dir glofas_aux_data
+   ```
+
+   Without these files, evaluation still writes the continuous metrics and the forecast fields.
+
+Point `inputdir` in your config at the processed folder.
+
+## Training
+
+```bash
+# Single GPU
+python train.py --yaml_config config/conus_5km_24hr_12var_small_v2.yaml
+
+# One node, 8 GPUs
+export HAPI_OPTIMIZE_DDP=0
+torchrun --nproc_per_node=8 train.py --yaml_config config/conus_5km_24hr_12var_small_v2.yaml
+
+# Multiple nodes
+export HAPI_OPTIMIZE_DDP=0
+torchrun --nnodes=2 --nproc_per_node=8 \
+    --rdzv-id=$JOB_ID --rdzv-backend=c10d --rdzv-endpoint=$MASTER_NODE \
+    train.py --yaml_config config/conus_5km_24hr_12var_small_v2.yaml
+```
+
+> [!IMPORTANT]
+> Export `HAPI_OPTIMIZE_DDP=0` for every multi-GPU run while `torch_compile` is on (the default), at any node count. Without it, DDPOptimizer's graph split crashes inductor's partitioner.
+
+`scripts/` has example batch jobs. `run_multigpu.sh` is a minimal single-node launcher for the pretraining config. The `run_lcrc*.sh` scripts are the PBS jobs we use on Argonne's LCRC cluster. They pick a config by `VARIANT`, count nodes from the PBS nodefile and launch `torchrun`; you will need to adapt them for your own cluster.
+
+### Pretraining and fine-tuning
+
+1. Pretrain single-step (`steps: 1`), for example with `config/conus_5km_24hr_12var_small_v2.yaml`.
+2. Fine-tune that checkpoint on multi-step rollouts, for example with `config/conus_5km_24hr_12var_small_multistepfinetune.yaml`:
+
+   ```yaml
+   fine_tune: true
+   pretraindir: ./path/to/pretrained/run
+   steps: 3          # rollout depth drawn uniformly from 1 to 3
+   ```
+
+The learned loss scales are frozen during fine-tuning. Set `hot_start: true` to resume a run from the latest checkpoint in `outdir`. Resuming also restores the optimizer state, so the variable schema must not change.
+
+## Evaluation
+
+Evaluation needs a trained checkpoint. The pretrained weights and auxiliary data will be released separately; a link will be added here.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python run_eval.py config/conus_5km_24hr_12var_small_multistepfinetune.yaml
+```
+
+Or from Python:
+
+```python
+from config_utils import load_yaml_config, normalize_variable_config, validate_variable_config
+from inference import inference
+
+config = validate_variable_config(normalize_variable_config(
+    load_yaml_config("config/conus_5km_24hr_12var_small_multistepfinetune.yaml")))
+config["batch_size"] = 1
+
+infer = inference(config, None)
+infer.evaluate()   # uses splits.test_range from the config
+```
+
+`evaluate()` loads `model_best.pth.tar` from `outdir` and writes two files there:
+
+- `evaluation_metrics.csv`: skill per variable and lead time, plus flood-detection scores when thresholds are available
+- `daily_prognostics.nc`: daily fields at every lead, in physical units. Discharge is stored as `hapi_discharge`, `persistence_discharge` and `target_discharge` (plus `glofas_discharge` when the baseline is available), and the other prognostics as `{var}_pred` and `{var}_target`
+
+`evaluate_splits.py` computes per-subset metrics from those NetCDFs. The notebooks in `notebooks/` contain analysis and case-study plots.
 
 ## Configuration
 
-Training is configured via YAML files in `config/`. The preferred format is the metadata-first `variables:` schema:
+Each run is one YAML file in `config/`. Variables are declared with their role and normalization:
 
 ```yaml
-# Experiment
-group: experiment_name
-outdir: ./output_directory
-hot_start: false
-fine_tune: false
-
-# Data
 variables:
   - name: river_discharge_in_the_last_24_hours
     role: prognostic
     norm: log1p
     target: true
-    init_log_var: -4.66
-    prior_weight: 5.0
+    init_log_var: -4.24
+    prior_weight: 1.0
   - name: runoff
     role: forcing
     norm: log1p
   - name: dem
     role: static
     norm: std
-inputdir: /path/to/data
+
+inputdir: /path/to/conus_5km
 file_label: '2005-2024'
+splits:
+  train_range: ['2005-01-01', '2022-12-31']
+  val_range:   ['2023-01-01', '2023-12-31']
+  test_range:  ['2024-01-01', '2024-11-01']
+
 batch_size: 6
 steps: 1
 history_size: 2
-
-# Loss
 loss: wmae
 uncertainty_loss: true
 
-# Model
 parameters:
   model: swinrope
-  role_aware_patch_embed: true
   patch_size: 2
   embed_dim: 192
   window_size: 8
   depths: '1 2 4'
   gated_attn: true
-  epochs: 2000
+  epochs: 6000
   base_lr: 5e-04
   lr_scheduler_name: cosine
 ```
 
-During config normalization, variables are reordered as `prognostic -> forcing -> static`, and the code derives:
-- `in_variables`
-- `num_prognostic`
-- `num_forcing`
-- `num_static`
-- `out_variables`
-- `custom_norm`
-- `init_log_vars`
-- `prior_weights`
+Variables are reordered as prognostic, forcing, static, and the channel counts, normalization list and per-target loss settings are derived from the list. Only prognostic targets take `init_log_var` and `prior_weight`.
 
-Legacy flat configs are still readable by the code, but the repository configs have been migrated to `variables:`.
+<details>
+<summary><b>Variable roles</b></summary>
 
-### Variable Roles
+| Role | Predicted? | During rollout |
+|---|---|---|
+| `prognostic` | Yes | The prediction is fed back as the next input |
+| `forcing` | No | The observed value is supplied at each step |
+| `static` | No | A fixed spatial field (for example DEM or upstream area) |
 
-- `prognostic`: predicted by the model and fed back autoregressively during rollout
-- `forcing`: input-only dynamic variables; ground truth is supplied at each step during rollout
-- `static`: input-only static context fields (for example DEM or upstream area)
+The loss covers prognostic targets only.
 
-Only prognostic targets should define `init_log_var` and `prior_weight`.
+</details>
 
-### Loss Configuration
-
-The loss function is applied only to prognostic target variables. Static inputs are excluded from the loss, and forcing variables are never predicted unless they are explicitly marked prognostic in the config.
-
-When `uncertainty_loss` is enabled, the model learns per-variable log-variance parameters that adaptively scale each variable's contribution to the loss. Prior weights (`prior_weights`) can be combined with uncertainty weighting — they scale the entire per-variable loss term (data + regularizer) so they control gradient priority without shifting the learned variance equilibrium.
+<details>
+<summary><b>Loss options</b></summary>
 
 | Option | Description |
-|--------|-------------|
+|---|---|
 | `loss: wmae` | Weighted mean absolute error |
-| `loss: wmse` | Weighted mean squared error |
-| `loss: HuberLoss` | Any `torch.nn` loss class name |
-| `prior_weights` | Derived from per-target `prior_weight` metadata when using `variables:` |
-| `num_static` | Derived from the number of `role: static` variables |
-| `uncertainty_loss: true` | Learnable per-variable uncertainty weighting |
-| `loss_step_decay` | Exponential decay factor across autoregressive steps |
-| `dt` | Sampling stride in dataset steps (default 1); `dt: 3` makes each model step 3 days on daily data. Inference uses `inference_dt`, falling back to `dt` |
+| `uncertainty_loss: true` | Learn a log-scale per variable that weights its loss term |
+| `prior_weight` (per variable) | Fixed multiplier on that variable's loss term; 1 for every variable in the paper |
 
-### Role-Aware Patch Embed
+</details>
 
-Set `parameters.role_aware_patch_embed: true` to enable the role-aware challenger. This frontend keeps prognostic, forcing, and static channels in separate branches until after role-specific patch projection, then fuses them before the Swin backbone.
+<details>
+<summary><b>Model options</b></summary>
 
-This works for both:
-- `parameters.model: swinv2`
-- `parameters.model: swinrope`
+- `parameters.model: swinrope`: Swin Transformer V2 blocks with 2D rotary position embeddings
+- `parameters.gated_attn: true`: gated attention
 
-## Usage
+</details>
 
-### Single-GPU Training
+## Repository layout
 
-```bash
-python train.py --yaml_config config/conus_5km_24hr_12var_small.yaml
 ```
-
-### Multi-GPU Training (single node)
-
-```bash
-torchrun --nproc_per_node=8 train.py --yaml_config config/conus_5km_24hr_12var_small.yaml
+├── train.py                  # Training loop (single- and multi-step)
+├── inference.py              # Inference and evaluation
+├── run_eval.py               # Evaluate a trained checkpoint
+├── evaluate_splits.py        # Per-subset metrics from saved forecasts
+├── loss.py                   # Weighted losses and uncertainty weighting
+├── dataloader.py             # Dataset, normalization and physical bounds
+├── input_data.py             # Loading the per-variable arrays
+├── config_utils.py           # Config loading, normalization and validation
+├── checkpointing.py          # Checkpoint files, rotation and resume
+├── distributed.py            # DDP setup
+├── lr_scheduler.py           # Learning-rate schedules
+├── vis.py                    # Plotting helpers
+├── train_sweep*.py           # Weights & Biases hyperparameter sweeps
+├── models/                   # Swin Transformer V2 and RoPE variants
+├── config/                   # Example YAML configs
+├── data/                     # Preprocessing, masks and flood thresholds
+├── scripts/                  # Example batch job scripts
+├── notebooks/                # Analysis and case-study notebooks
+└── tests/                    # CPU-only unit tests
 ```
-
-### Multi-Node Training
-
-```bash
-torchrun --nnodes=2 --nproc_per_node=8 \
-    --rdzv-id=$JOB_ID --rdzv-backend=c10d --rdzv-endpoint=$MASTER_NODE \
-    train.py --yaml_config config/conus_5km_24hr_12var_small.yaml
-```
-
-Any launcher must export `HAPI_OPTIMIZE_DDP=0` — at any node count — when
-`torch_compile` is on; DDPOptimizer's graph split crashes inductor's
-partitioner. `scripts/run_multigpu.sh` is a minimal batch-scheduler example;
-`scripts/run_lcrc.sh` is the PBS job script used for the runs in this repo.
-It picks a config by `VARIANT`, derives the node count from the PBS
-nodefile, and exports that variable before launching `torchrun`.
-
-### Inference
-
-```python
-from config_utils import load_yaml_config, normalize_variable_config, validate_variable_config
-from inference import inference
-
-config = load_yaml_config('./config/conus_5km_24hr_12var_small.yaml')
-config = validate_variable_config(normalize_variable_config(config))
-config["batch_size"] = 1
-
-# Test slice comes from splits.test_range in the YAML config.
-infer = inference(config, None)
-infer.evaluate()  # writes evaluation_metrics.csv + daily_prognostics.nc to outdir
-```
-
-`evaluate()` is the only inference entry point. It writes each prognostic as
-`{var}_pred` / `{var}_target` at every rollout lead in physical units, plus the
-persistence and GloFAS discharge baselines. If the GloFAS return-level files are
-absent it skips the flood-detection metrics and still writes the continuous
-metrics and the prediction fields.
-
-See `notebooks/analysis.ipynb` and `notebooks/case_study.ipynb` for detailed examples.
-
-### Resuming Training
-
-Set `hot_start: true` in the config to resume from the latest checkpoint in `outdir`.
-
-### Fine-Tuning
-
-For multi-step fine-tuning from a single-step pretrained model:
-
-```yaml
-hot_start: false
-fine_tune: true
-pretraindir: ./path/to/pretrained/model
-steps: 3  # fine-tune for 3-step rollout
-```
-
-When `modelonly=True` restore is used for fine-tuning, checkpoints can be remapped when variable schemas change.
-
-Supported remapping today:
-- baseline patch embed (`patch_embed.proj`): add / remove / reorder variables
-- role-aware patch embed: add / remove / reorder / reclassify variables across prognostic / forcing / static
-
-Output-side remapping is name-based for prognostic targets. If a variable becomes prognostic but was not prognostic in the old checkpoint, its output head is initialized from the old prognostic average.
-
-## Variables
-
-The repository now contains two main 12-variable schema families:
-- legacy-baseline style: 10 prognostic + 2 static
-- role-aware FM style: 4 prognostic + 6 forcing + 2 static
-
-Some migrated configs changed both format and task definition. In particular, several `*_small`, `*_medium`, `*_large`, `*_sweep`, and role-aware configs now use the 4+6+2 role-aware setup rather than the older 10+0+2 setup. Those runs are valid head-to-head comparisons within the new schema family, but they are not directly comparable to older 10-target experiments without accounting for the task change.
-
-The current foundation-model direction is the role-aware split:
-
-| # | Variable | Type |
-|---|----------|------|
-| 0 | River discharge (24h) | Prognostic |
-| 1 | Runoff water equivalent | Prognostic |
-| 2 | Snow depth water equivalent | Prognostic |
-| 3 | Soil wetness index | Prognostic |
-| 4 | Runoff | Forcing |
-| 5 | Total precipitation | Forcing |
-| 6 | Total evaporation | Forcing |
-| 7 | Volumetric soil water (layer 1) | Forcing |
-| 8 | Surface solar radiation downwards | Forcing |
-| 9 | 2m temperature | Forcing |
-| 10 | DEM (elevation) | Static |
-| 11 | Upstream area | Static |
-
-## Checkpoints
-
-Checkpoints are saved to `outdir` and contain:
-- Model weights
-- Optimizer state
-- Variable schema metadata (`in_variables`, `num_prognostic`, `num_forcing`, `num_static`)
-- Best validation metric
-
-The best model is saved separately as `model_best.pth.tar`.
-
-## License
-
-Hapi is released under the MIT License; see [LICENSE](LICENSE). Copyright © 2026, UChicago Argonne, LLC.
-
-## Acknowledgments
-
-The Swin Transformer V2 implementation is based on the [official Microsoft implementation](https://github.com/microsoft/Swin-Transformer) by Ze Liu, licensed under the MIT License; see [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).

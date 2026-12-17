@@ -24,6 +24,7 @@ job_logs*/
 # Generated model/data/output artifacts
 *.nc
 *.png
+!assets/*.png
 *.webp
 *.csv
 *.pickle
