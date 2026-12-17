@@ -143,9 +143,7 @@ class inference(trainer):
             history_size=self.history_size,
             masks=self.masks.to("cpu"),
             steps=config["steps"],
-            dt=config.get(
-                "inference_dt", 1
-            ),  # 3 corresponds to 6hr interval for 2-hourly data; 1 corresponds to 24hr interval for daily data
+            dt=config.get("inference_dt", config.get("dt", 1)),  # stride in dataset steps
             dates=date,
             stats_path=stats_path,
             variables=bundle.variables,

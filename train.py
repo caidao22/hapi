@@ -635,7 +635,7 @@ class trainer:
             distributed=self.conn.isdistributed,
             device=self.conn.device,
             steps=config["steps"],
-            dt=1,  # 3 corresponds to 6hr interval for 2-hourly data; 1 corresponds to 24hr interval for daily data
+            dt=config.get("dt", 1),  # sampling stride in dataset steps; 3 = every 3rd day for daily data
             train_range=self.train_range,
             val_range=self.val_range,
             dates=bundle.dates,

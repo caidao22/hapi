@@ -150,6 +150,7 @@ When `uncertainty_loss` is enabled, the model learns per-variable log-variance p
 | `num_static` | Derived from the number of `role: static` variables |
 | `uncertainty_loss: true` | Learnable per-variable uncertainty weighting |
 | `loss_step_decay` | Exponential decay factor across autoregressive steps |
+| `dt` | Sampling stride in dataset steps (default 1); `dt: 3` makes each model step 3 days on daily data. Inference uses `inference_dt`, falling back to `dt` |
 
 ### Role-Aware Patch Embed
 
