@@ -81,17 +81,19 @@ The paper's configs train on 2005 through 2022, validate on 2023 and test on 202
 
 ### Preparing the dataset
 
+The ERA5-Land inputs are available from the [Copernicus Climate Change Service](https://cds.climate.copernicus.eu), and the GloFAS reanalysis from the [GloFAS portal](https://global-flood.emergency.copernicus.eu). The upstream drainage area is distributed with the GloFAS v4.0 auxiliary data.
+
 1. Regrid the raw GRIB files into per-variable `.npy` arrays:
 
    ```bash
    export HAPI_DATA_ROOT=/path/to/processed   # output root
-   export HAPI_ERA5_DIR=/path/to/ERA5         # <var>/<var>_<year>.grib
-   export HAPI_LIS_DIR=/path/to/LIS           # <var>/<var>_<year>.grib
+   export HAPI_ERA5_DIR=/path/to/ERA5-Land    # <var>/<var>_<year>.grib
+   export HAPI_GLOFAS_DIR=/path/to/GloFAS     # <var>/<var>_<year>.grib
 
    python data/data_preprocess_512_1152.py --output_dir conus_5km --date_range 2005-2024
    ```
 
-   Each path can also be passed as an argument (`--data_root`, `--era5_dir`, `--lis_dir`). The static fields are read from the working directory: `USGS_5KM_DEM.csv` and `uparea_glofas_v4_0.nc`. Skip either with `--skip_dem` or `--skip_uparea`.
+   Each path can also be passed as an argument (`--data_root`, `--era5_dir`, `--glofas_dir`). The static fields are read from the working directory: `USGS_5KM_DEM.csv` and `uparea_glofas_v4_0.nc`. Skip either with `--skip_dem` or `--skip_uparea`.
 
 2. Build the land mask used by training and inference:
 

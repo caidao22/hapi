@@ -1,10 +1,10 @@
 # Example usage:
 #   python3 data/data_preprocess_512_1152.py --data_root /path/to/processed \
-#       --era5_dir /path/to/COPERNICUS_DATA --lis_dir /path/to/LIS
+#       --era5_dir /path/to/ERA5-Land --glofas_dir /path/to/GloFAS
 #   python3 data/data_preprocess_512_1152.py --date_range 202302-202304 --output_dir 5km_small
 #
-# --data_root, --era5_dir and --lis_dir fall back to the HAPI_DATA_ROOT,
-# HAPI_ERA5_DIR and HAPI_LIS_DIR environment variables.
+# --data_root, --era5_dir and --glofas_dir fall back to the HAPI_DATA_ROOT,
+# HAPI_ERA5_DIR and HAPI_GLOFAS_DIR environment variables.
 
 import numpy as np
 import xarray as xr
@@ -23,9 +23,9 @@ parser.add_argument("--output_dir", type=str, default="5km",
 parser.add_argument("--data_root", type=str, default=os.environ.get("HAPI_DATA_ROOT"),
                     help="Root for processed output (env: HAPI_DATA_ROOT)")
 parser.add_argument("--era5_dir", type=str, default=os.environ.get("HAPI_ERA5_DIR"),
-                    help="ERA5 GRIB root, laid out as <var>/<var>_<year>.grib (env: HAPI_ERA5_DIR)")
-parser.add_argument("--lis_dir", type=str, default=os.environ.get("HAPI_LIS_DIR"),
-                    help="LIS/GloFAS GRIB root, laid out as <var>/<var>_<year>.grib (env: HAPI_LIS_DIR)")
+                    help="ERA5-Land GRIB root, laid out as <var>/<var>_<year>.grib (env: HAPI_ERA5_DIR)")
+parser.add_argument("--glofas_dir", type=str, default=os.environ.get("HAPI_GLOFAS_DIR"),
+                    help="GloFAS reanalysis GRIB root, laid out as <var>/<var>_<year>.grib (env: HAPI_GLOFAS_DIR)")
 parser.add_argument(
     "--era5_variables",
     nargs="*",
@@ -36,7 +36,7 @@ parser.add_argument(
     "--streamflow_variables",
     nargs="*",
     default=None,
-    help="LIS/GloFAS variable names to preprocess. Use 'all' to export every variable found in the first requested year.",
+    help="GloFAS variable names to preprocess. Use 'all' to export every variable found in the first requested year.",
 )
 parser.add_argument(
     "--skip_dem",
@@ -66,7 +66,7 @@ parser.add_argument(
     help="Number of parallel streamflow worker processes. Defaults to one per selected variable.",
 )
 args = parser.parse_args()
-for _flag, _env in (("data_root", "HAPI_DATA_ROOT"), ("era5_dir", "HAPI_ERA5_DIR"), ("lis_dir", "HAPI_LIS_DIR")):
+for _flag, _env in (("data_root", "HAPI_DATA_ROOT"), ("era5_dir", "HAPI_ERA5_DIR"), ("glofas_dir", "HAPI_GLOFAS_DIR")):
     if not getattr(args, _flag):
         parser.error(f"--{_flag} is required (or set {_env})")
 
@@ -416,7 +416,7 @@ def process_streamflow_variable(varname):
         t0 = time.time()
         print(f"[{varname}] loading year {year} ({yi+1}/{len(years_list)})...", flush=True)
         ds1 = xr.load_dataset(
-            f"{args.lis_dir}/{varname}/{varname}_{year}.grib",
+            f"{args.glofas_dir}/{varname}/{varname}_{year}.grib",
             engine="cfgrib",
             decode_timedelta=False,
         )
@@ -459,7 +459,7 @@ if __name__ == "__main__":
     streamflow_variables = resolve_variables(
         args.streamflow_variables,
         DEFAULT_STREAMFLOW_VARIABLES,
-        args.lis_dir,
+        args.glofas_dir,
     )
     if not args.skip_dem:
         process_dem()
