@@ -86,7 +86,7 @@ else
 fi
 
 export OMP_NUM_THREADS=1
-export NUM_TRAINERS=8 #number of GPUs on each node
+export NUM_TRAINERS=${NUM_TRAINERS:-8} # GPUs per node; override with qsub -v NUM_TRAINERS=1
 
 NNODES=$(wc -w <<< "$ALL_NODES")
 if [[ $NNODES == 1 ]]; then
