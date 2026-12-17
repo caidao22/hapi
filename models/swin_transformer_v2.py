@@ -2,7 +2,7 @@
 # Swin Transformer V2 (modified)
 # This file incorporates work covered by the following copyright
 # Copyright (c) 2022 Microsoft
-# Licensed under The MIT License [see LICENSE for details]
+# Licensed under The MIT License [see THIRD_PARTY_NOTICES for details]
 # Written by Ze Liu
 # --------------------------------------------------------
 

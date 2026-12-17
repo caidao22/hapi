@@ -1,6 +1,8 @@
 # --------------------------------------------------------
 # Swin Transformer with 2D Rotary Position Embedding
 # Based on Swin Transformer V2 (Microsoft)
+# Copyright (c) 2022 Microsoft
+# Licensed under The MIT License [see THIRD_PARTY_NOTICES for details]
 # --------------------------------------------------------
 
 import torch

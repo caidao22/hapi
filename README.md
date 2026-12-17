@@ -269,6 +269,10 @@ Checkpoints are saved to `outdir` and contain:
 
 The best model is saved separately as `model_best.pth.tar`.
 
+## License
+
+Hapi is released under the MIT License; see [LICENSE](LICENSE). Copyright © 2026, UChicago Argonne, LLC.
+
 ## Acknowledgments
 
-The Swin Transformer V2 implementation is based on the [official Microsoft implementation](https://github.com/microsoft/Swin-Transformer) by Ze Liu, licensed under the MIT License.
+The Swin Transformer V2 implementation is based on the [official Microsoft implementation](https://github.com/microsoft/Swin-Transformer) by Ze Liu, licensed under the MIT License; see [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
